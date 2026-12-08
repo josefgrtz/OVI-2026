@@ -1,0 +1,238 @@
+from dataclasses import dataclass, field
+from typing import Optional, Protocol
+
+import numpy as np
+from PySide6.QtCore import Property, QTimer, QObject, Signal, Slot
+
+import rectangle_measurement as measurement
+
+
+@dataclass
+class FrameResult:
+    frame: np.ndarray
+    mask: np.ndarray
+    measurements: list[measurement.QuadMeasurement] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+class MeasurementBackend:
+    def __init__(
+        self,
+        camera_kind: str = "realsense",
+        saturation_threshold: int = 45,
+        min_area_ratio: float = 0.01,
+    ) -> None:
+        self.camera_kind = camera_kind
+        self.saturation_threshold = saturation_threshold
+        self.min_area_ratio = min_area_ratio
+        self.camera = None
+        self.align = None
+        self.profile = None
+        self.rs = None
+
+    def open(self) -> None:
+        self.camera, self.align, self.profile, self.rs = measurement.open_camera(
+            self.camera_kind
+        )
+
+    def close(self) -> None:
+        if self.camera is None:
+            return
+        if self.camera_kind == "realsense":
+            self.camera.stop()
+        else:
+            self.camera.release()
+        self.camera = None
+        self.align = None
+
+    def read_frame(self) -> FrameResult:
+        if self.camera is None:
+            return FrameResult(
+                frame=np.zeros((480, 640, 3), dtype=np.uint8),
+                mask=np.zeros((480, 640), dtype=np.uint8),
+                error="Kamera ist nicht gestartet.",
+            )
+
+        depth_frame = None
+        intrinsics = None
+
+        if self.camera_kind == "realsense":
+            frames = self.camera.wait_for_frames()
+            frames = self.align.process(frames)
+            color_frame = frames.get_color_frame()
+            depth_frame = frames.get_depth_frame()
+            if not color_frame:
+                return FrameResult(
+                    frame=np.zeros((480, 640, 3), dtype=np.uint8),
+                    mask=np.zeros((480, 640), dtype=np.uint8),
+                    error="Kein gueltiges Farbbild empfangen.",
+                )
+            frame = np.asanyarray(color_frame.get_data())
+            if depth_frame:
+                depth_profile = depth_frame.profile
+                intrinsics = depth_profile.as_video_stream_profile().get_intrinsics()
+        else:
+            ok, frame = self.camera.read()
+            if not ok:
+                return FrameResult(
+                    frame=np.zeros((480, 640, 3), dtype=np.uint8),
+                    mask=np.zeros((480, 640), dtype=np.uint8),
+                    error="Webcam konnte kein Bild liefern.",
+                )
+
+        mask = measurement.find_object_mask(
+            frame,
+            self.saturation_threshold,
+        )
+        results = measurement.find_objects(
+            frame,
+            self.saturation_threshold,
+            self.min_area_ratio,
+        )
+        if self.camera_kind == "realsense" and depth_frame is not None:
+            for result in results:
+                measured = measurement.realsense_measurement(
+                    result.quad,
+                    depth_frame,
+                    intrinsics,
+                )
+                if measured is not None:
+                    result.width_mm, result.height_mm, distance_m = measured
+                    result.distance_mm = distance_m * 1000.0
+
+        rendered = measurement.draw_measurements(frame, results)
+
+        return FrameResult(
+            frame=rendered,
+            mask=mask,
+            measurements=results,
+        )
+
+
+class FrameProvider(Protocol):
+    def set_live(self, frame: np.ndarray) -> None: ...
+
+    def set_mask(self, mask: np.ndarray) -> None: ...
+
+
+class MeasurementController(QObject):
+    statusChanged = Signal(str)
+    frameChanged = Signal()
+    measurementsChanged = Signal()
+
+    def __init__(self, provider: FrameProvider) -> None:
+        super().__init__()
+        self._provider = provider
+        self._backend = MeasurementBackend()
+        self._timer = QTimer(self)
+        self._timer.setInterval(30)
+        self._timer.timeout.connect(self.update_frame)
+        self._status = "Kamera wird gestartet"
+        self._measurements = []
+        self._sequence = 0
+
+    @Property(str, notify=statusChanged)
+    def status(self) -> str:
+        return self._status
+
+    @Property("QVariantList", notify=measurementsChanged)
+    def measurements(self) -> list:
+        return self._measurements
+
+    @Property(str, notify=frameChanged)
+    def liveUrl(self) -> str:
+        return f"image://frames/live/{self._sequence}"
+
+    @Property(str, notify=frameChanged)
+    def maskUrl(self) -> str:
+        return f"image://frames/mask/{self._sequence}"
+
+    def set_status(self, value: str) -> None:
+        if value != self._status:
+            self._status = value
+            self.statusChanged.emit(value)
+
+    def set_measurements(self, values: list) -> None:
+        self._measurements = values
+        self.measurementsChanged.emit()
+
+    @Slot(str, result=bool)
+    def select_camera(self, camera_kind: str) -> bool:
+        self._timer.stop()
+        self._backend.close()
+        self._backend = MeasurementBackend(camera_kind=camera_kind)
+        try:
+            self._backend.open()
+        except Exception as error:
+            self.set_status(str(error))
+            self.set_measurements([])
+            return False
+
+        self._timer.start()
+        self.set_status("Livebild aktiv")
+        return True
+
+    @Slot(int)
+    def set_saturation_threshold(self, threshold: int) -> None:
+        self._backend.saturation_threshold = threshold
+
+    @Slot(float)
+    def set_min_area_ratio(self, min_area_ratio: float) -> None:
+        self._backend.min_area_ratio = min_area_ratio
+
+    @Slot()
+    def shutdown(self) -> None:
+        self._timer.stop()
+        self._backend.close()
+
+    @Slot()
+    def update_frame(self) -> None:
+        try:
+            frame_result = self._backend.read_frame()
+        except Exception as error:
+            self._timer.stop()
+            self._backend.close()
+            self.set_status(str(error))
+            self.set_measurements([])
+            return
+
+        self._provider.set_live(frame_result.frame)
+        self._provider.set_mask(frame_result.mask)
+        self._sequence += 1
+        self.frameChanged.emit()
+
+        if frame_result.error:
+            self.set_status(frame_result.error)
+            self.set_measurements([])
+            return
+
+        displayed_measurements = []
+        for index, result in enumerate(frame_result.measurements, start=1):
+            if result.width_mm is not None and result.height_mm is not None:
+                width = f"{result.width_mm:.1f} mm"
+                height = f"{result.height_mm:.1f} mm"
+            else:
+                width = f"{result.width_px:.1f} px"
+                height = f"{result.height_px:.1f} px"
+
+            distance = (
+                f"{result.distance_mm:.1f} mm"
+                if result.distance_mm is not None
+                else ""
+            )
+            displayed_measurements.append(
+                {
+                    "name": f"Tuch {index}",
+                    "width": width,
+                    "height": height,
+                    "distance": distance,
+                }
+            )
+
+        self.set_measurements(displayed_measurements)
+        if displayed_measurements:
+            count = len(displayed_measurements)
+            noun = "Rechteck" if count == 1 else "Rechtecke"
+            self.set_status(f"{count} {noun} erkannt")
+        else:
+            self.set_status("Keine Rechtecke erkannt")
