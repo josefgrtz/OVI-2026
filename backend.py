@@ -42,10 +42,12 @@ class MeasurementBackend:
         camera_kind: str = "realsense",
         saturation_threshold: int = 45,
         min_area_ratio: float = 0.01,
+        closing_size: int = 7,
     ) -> None:
         self.camera_kind = camera_kind
         self.saturation_threshold = saturation_threshold
         self.min_area_ratio = min_area_ratio
+        self.closing_size = closing_size
         self.camera = None
         self.align = None
         self.profile = None
@@ -104,11 +106,13 @@ class MeasurementBackend:
         mask = measurement.find_object_mask(
             frame,
             self.saturation_threshold,
+            self.closing_size,
         )
         results = measurement.find_objects(
             frame,
             self.saturation_threshold,
             self.min_area_ratio,
+            self.closing_size,
         )
         if self.camera_kind == "realsense" and depth_frame is not None:
             for result in results:
@@ -188,7 +192,12 @@ class MeasurementController(QObject):
     def select_camera(self, camera_kind: str) -> bool:
         self._timer.stop()
         self._backend.close()
-        self._backend = MeasurementBackend(camera_kind=camera_kind)
+        self._backend = MeasurementBackend(
+            camera_kind=camera_kind,
+            saturation_threshold=self._backend.saturation_threshold,
+            min_area_ratio=self._backend.min_area_ratio,
+            closing_size=self._backend.closing_size,
+        )
         try:
             self._backend.open()
         except Exception as error:
@@ -207,6 +216,10 @@ class MeasurementController(QObject):
     @Slot(float)
     def set_min_area_ratio(self, min_area_ratio: float) -> None:
         self._backend.min_area_ratio = min_area_ratio
+
+    @Slot(int)
+    def set_closing_size(self, closing_size: int) -> None:
+        self._backend.closing_size = closing_size
 
     @Slot()
     def shutdown(self) -> None:

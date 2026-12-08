@@ -111,7 +111,11 @@ def fit_smoothed_quad(contour: np.ndarray) -> np.ndarray:
     return order_quad(quad)
 
 
-def segment_colored_object(frame: np.ndarray, saturation_threshold: int) -> np.ndarray:
+def segment_colored_object(
+    frame: np.ndarray,
+    saturation_threshold: int,
+    closing_size: int = 7,
+) -> np.ndarray:
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     saturation = cv2.GaussianBlur(hsv[:, :, 1], (5, 5), 0)
     _, mask = cv2.threshold(
@@ -121,7 +125,7 @@ def segment_colored_object(frame: np.ndarray, saturation_threshold: int) -> np.n
         cv2.THRESH_BINARY,
     )
 
-    close_size = max(15, min(31, int(min(frame.shape[:2]) / 18) | 1))
+    close_size = max(1, min(31, int(closing_size) | 1))
     close_kernel = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
         (close_size, close_size),
@@ -139,8 +143,13 @@ def segment_colored_object(frame: np.ndarray, saturation_threshold: int) -> np.n
 def find_object_mask(
     frame: np.ndarray,
     saturation_threshold: int,
+    closing_size: int = 7,
 ) -> np.ndarray:
-    colored_mask = segment_colored_object(frame, saturation_threshold)
+    colored_mask = segment_colored_object(
+        frame,
+        saturation_threshold,
+        closing_size,
+    )
     return cv2.bitwise_not(colored_mask)
 
 
@@ -171,8 +180,9 @@ def find_objects(
     frame: np.ndarray,
     saturation_threshold: int,
     min_area_ratio: float,
+    closing_size: int = 7,
 ) -> list[QuadMeasurement]:
-    mask = segment_colored_object(frame, saturation_threshold)
+    mask = segment_colored_object(frame, saturation_threshold, closing_size)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     image_height, image_width = frame.shape[:2]
     image_area = image_height * image_width
@@ -201,6 +211,13 @@ def find_objects(
         fill_ratio = area / hull_area
         rectangularity = hull_area / rect_area
         if fill_ratio < 0.60 or rectangularity < 0.65:
+            continue
+
+        perimeter = cv2.arcLength(hull, True)
+        approximation = cv2.approxPolyDP(hull, perimeter * 0.02, True)
+        if len(approximation) != 4:
+            continue
+        if not is_rectangular_quad(order_quad(approximation)):
             continue
 
         quad = fit_smoothed_quad(contour)
@@ -347,11 +364,19 @@ def main() -> int:
         default=45,
         help="Mindest-Farbsättigung für die Segmentierung (HSV, 0 bis 255)",
     )
+    parser.add_argument(
+        "--closing-size",
+        type=int,
+        default=7,
+        help="Größe des Morphologie-Schließkerns; kleiner hält nahe Tücher getrennt",
+    )
     parser.add_argument("--min-area-ratio", type=float, default=0.01)
     args = parser.parse_args()
 
     if not 0 <= args.saturation_threshold <= 255:
         parser.error("--saturation-threshold muss zwischen 0 und 255 liegen")
+    if not 1 <= args.closing_size <= 31 or args.closing_size % 2 == 0:
+        parser.error("--closing-size muss eine ungerade Zahl zwischen 1 und 31 sein")
 
     try:
         camera, align, profile, rs = open_camera(args.camera)
@@ -382,6 +407,7 @@ def main() -> int:
                 frame,
                 args.saturation_threshold,
                 args.min_area_ratio,
+                args.closing_size,
             )
             if args.camera == "realsense":
                 for result in results:
@@ -392,7 +418,10 @@ def main() -> int:
 
             output = draw_measurements(frame, results)
             cv2.imshow("Ergebnis", output)
-            cv2.imshow("Binarmaske", find_object_mask(frame, args.saturation_threshold))
+            cv2.imshow(
+                "Binarmaske",
+                find_object_mask(frame, args.saturation_threshold, args.closing_size),
+            )
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):

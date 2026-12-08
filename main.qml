@@ -9,6 +9,7 @@ ApplicationWindow {
     title: "Rechteckmessung mit OpenCV"
 
     property int saturationThreshold: 45
+    property int closingSize: 7
     property real areaValue: 0.01
 
     RowLayout {
@@ -49,6 +50,24 @@ ApplicationWindow {
                     }
                 }
                 Label { text: saturationThreshold.toString() }
+
+                Label { text: "Lueckenschluss (px)" }
+                Slider {
+                    Layout.fillWidth: true
+                    from: 1
+                    to: 31
+                    stepSize: 2
+                    value: closingSize
+                    onMoved: {
+                        closingSize = Math.round(value)
+                        measurement.set_closing_size(closingSize)
+                    }
+                }
+                Label { text: closingSize.toString() }
+                Label {
+                    text: "Kleiner = besser getrennte Tücher"
+                    font.pixelSize: 11
+                }
 
                 Label { text: "Minimale Objektflaeche" }
                 Slider {
