@@ -131,6 +131,13 @@ ApplicationWindow {
                         font.bold: true
                     }
 
+                    Label {
+                        Layout.fillWidth: true
+                        text: measurement.idealDimensions
+                        font.pixelSize: 11
+                        wrapMode: Text.Wrap
+                    }
+
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: 4
@@ -169,29 +176,47 @@ ApplicationWindow {
                             required property var modelData
                             required property int index
                             width: measurementList.width
-                            height: 34
-                            color: index % 2 === 0 ? "#eef2f7" : "#ffffff"
+                            height: modelData.warning.length > 0 ? 56 : 34
+                            color: modelData.warning.length > 0
+                                ? "#ffe2e2"
+                                : (index % 2 === 0 ? "#eef2f7" : "#ffffff")
 
-                            RowLayout {
+                            ColumnLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 4
-                                anchors.rightMargin: 4
-                                spacing: 4
+                                spacing: 0
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    Layout.preferredHeight: 34
+                                    Layout.leftMargin: 4
+                                    Layout.rightMargin: 4
+                                    spacing: 4
+
+                                    Label {
+                                        text: modelData.name
+                                        Layout.preferredWidth: 66
+                                        elide: Text.ElideRight
+                                    }
+                                    Label {
+                                        text: modelData.width
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                    }
+                                    Label {
+                                        text: modelData.height
+                                        Layout.fillWidth: true
+                                        elide: Text.ElideRight
+                                    }
+                                }
 
                                 Label {
-                                    text: modelData.name
-                                    Layout.preferredWidth: 66
-                                    elide: Text.ElideRight
-                                }
-                                Label {
-                                    text: modelData.width
+                                    visible: modelData.warning.length > 0
+                                    text: "WARNUNG: " + modelData.warning
+                                    color: "#b00020"
+                                    font.bold: true
+                                    font.pixelSize: 11
                                     Layout.fillWidth: true
-                                    elide: Text.ElideRight
-                                }
-                                Label {
-                                    text: modelData.height
-                                    Layout.fillWidth: true
-                                    elide: Text.ElideRight
+                                    Layout.leftMargin: 4
                                 }
                             }
                         }

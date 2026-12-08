@@ -7,6 +7,27 @@ from PySide6.QtCore import Property, QTimer, QObject, Signal, Slot
 import rectangle_measurement as measurement
 
 
+IDEAL_WIDTH_MM = 175.0
+IDEAL_HEIGHT_MM = 206.0
+DIMENSION_TOLERANCE_MM = 5.0
+
+
+def dimension_warning(width_mm: Optional[float], height_mm: Optional[float]) -> str:
+    if width_mm is None or height_mm is None:
+        return ""
+
+    deviations = []
+    for label, measured, ideal in (
+        ("Breite", width_mm, IDEAL_WIDTH_MM),
+        ("Hoehe", height_mm, IDEAL_HEIGHT_MM),
+    ):
+        deviation = measured - ideal
+        if abs(deviation) > DIMENSION_TOLERANCE_MM:
+            deviations.append(f"{label} {deviation:+.1f} mm")
+
+    return "; ".join(deviations)
+
+
 @dataclass
 class FrameResult:
     frame: np.ndarray
@@ -139,6 +160,13 @@ class MeasurementController(QObject):
     def measurements(self) -> list:
         return self._measurements
 
+    @Property(str, constant=True)
+    def idealDimensions(self) -> str:
+        return (
+            f"Soll: {IDEAL_WIDTH_MM:.0f} x {IDEAL_HEIGHT_MM:.0f} mm "
+            f"(Toleranz +/-{DIMENSION_TOLERANCE_MM:.0f} mm)"
+        )
+
     @Property(str, notify=frameChanged)
     def liveUrl(self) -> str:
         return f"image://frames/live/{self._sequence}"
@@ -220,12 +248,14 @@ class MeasurementController(QObject):
                 if result.distance_mm is not None
                 else ""
             )
+            warning = dimension_warning(result.width_mm, result.height_mm)
             displayed_measurements.append(
                 {
                     "name": f"Tuch {index}",
                     "width": width,
                     "height": height,
                     "distance": distance,
+                    "warning": warning,
                 }
             )
 
@@ -233,6 +263,14 @@ class MeasurementController(QObject):
         if displayed_measurements:
             count = len(displayed_measurements)
             noun = "Rechteck" if count == 1 else "Rechtecke"
-            self.set_status(f"{count} {noun} erkannt")
+            warnings = [
+                f"{item['name']}: {item['warning']}"
+                for item in displayed_measurements
+                if item["warning"]
+            ]
+            if warnings:
+                self.set_status(f"{count} {noun} erkannt - WARNUNG: {' | '.join(warnings)}")
+            else:
+                self.set_status(f"{count} {noun} erkannt")
         else:
             self.set_status("Keine Rechtecke erkannt")
