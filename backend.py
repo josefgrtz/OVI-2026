@@ -36,6 +36,7 @@ class FrameResult:
     mask: np.ndarray
     measurements: list[measurement.QuadMeasurement] = field(default_factory=list)
     error: Optional[str] = None
+    pattern_outlines: list[np.ndarray] = field(default_factory=list)
 
 
 class MeasurementBackend:
@@ -126,11 +127,15 @@ class MeasurementBackend:
                 mask=mask,
                 error="Mustervorlage wurde nicht geladen.",
             )
+        pattern_outlines = []
         for result in results:
-            result.quality_warning = self.pattern_inspector.inspect(
+            inspection = self.pattern_inspector.inspect_with_location(
                 frame,
                 result.mask,
             )
+            result.quality_warning = inspection.warning
+            if inspection.reference_outline is not None:
+                pattern_outlines.append(inspection.reference_outline)
         if self.camera_kind == "realsense" and depth_frame is not None:
             for result in results:
                 measured = measurement.realsense_measurement(
@@ -148,6 +153,7 @@ class MeasurementBackend:
             frame=rendered,
             mask=mask,
             measurements=results,
+            pattern_outlines=pattern_outlines,
         )
 
 
@@ -155,6 +161,10 @@ class FrameProvider(Protocol):
     def set_live(self, frame: np.ndarray) -> None: ...
 
     def set_mask(self, mask: np.ndarray) -> None: ...
+
+    def set_reference(self, reference: np.ndarray) -> None: ...
+
+    def set_pattern_outlines(self, outlines: list[np.ndarray]) -> None: ...
 
 
 class QualityWarningFilter:
@@ -252,6 +262,10 @@ class MeasurementController(QObject):
     def maskUrl(self) -> str:
         return f"image://frames/mask/{self._sequence}"
 
+    @Property(str, notify=frameChanged)
+    def patternUrl(self) -> str:
+        return f"image://frames/pattern/{self._sequence}"
+
     def set_status(self, value: str) -> None:
         if value != self._status:
             self._status = value
@@ -281,6 +295,8 @@ class MeasurementController(QObject):
             self.set_measurements([])
             return False
 
+        if self._backend.pattern_inspector is not None:
+            self._provider.set_reference(self._backend.pattern_inspector.reference)
         self._timer.start()
         self.set_status("Livebild aktiv")
         return True
@@ -315,6 +331,7 @@ class MeasurementController(QObject):
 
         self._provider.set_live(frame_result.frame)
         self._provider.set_mask(frame_result.mask)
+        self._provider.set_pattern_outlines(frame_result.pattern_outlines)
         self._sequence += 1
         self.frameChanged.emit()
 

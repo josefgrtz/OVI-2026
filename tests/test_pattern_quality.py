@@ -2,7 +2,10 @@ import unittest
 
 import numpy as np
 
-from pattern_quality import compare_aligned_pattern
+from pattern_quality import (
+    compare_aligned_pattern,
+    map_mask_outline_to_reference,
+)
 from rectangle_measurement import find_fabric_objects, segment_fabric
 
 
@@ -66,6 +69,25 @@ class PatternComparisonTests(unittest.TestCase):
 
         self.assertIn("Heller Strich im Muster erkannt", warning)
         self.assertNotIn("Muster fehlt teilweise", warning)
+
+    def test_cloth_outline_is_mapped_into_reference_coordinates(self) -> None:
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[20:61, 10:41] = 255
+        frame_to_reference = np.array(
+            [[1, 0, 100], [0, 1, 30], [0, 0, 1]],
+            dtype=np.float64,
+        )
+
+        outline = map_mask_outline_to_reference(
+            mask,
+            frame_to_reference,
+            (300, 300, 3),
+        )
+
+        self.assertIsNotNone(outline)
+        points = outline.reshape(-1, 2)
+        self.assertEqual(tuple(points.min(axis=0)), (110.0, 50.0))
+        self.assertEqual(tuple(points.max(axis=0)), (140.0, 90.0))
 
 
 if __name__ == "__main__":

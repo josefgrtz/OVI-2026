@@ -1,4 +1,6 @@
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -12,6 +14,12 @@ MISSING_PRINT_EXPECTED_SATURATION_MIN = 65
 MISSING_PRINT_ACTUAL_SATURATION_MAX = 30
 MISSING_PRINT_LUMINANCE_DELTA_MIN = 25
 MISSING_PRINT_AREA_RATIO = 0.02
+
+
+@dataclass
+class PatternInspection:
+    warning: str
+    reference_outline: Optional[np.ndarray] = None
 
 
 def compare_aligned_pattern(
@@ -106,6 +114,31 @@ def compare_aligned_pattern(
     return "; ".join(warnings)
 
 
+def map_mask_outline_to_reference(
+    cloth_mask: np.ndarray,
+    frame_to_reference: np.ndarray,
+    reference_shape: tuple[int, ...],
+) -> Optional[np.ndarray]:
+    contours, _ = cv2.findContours(
+        np.uint8(cloth_mask > 0),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if not contours:
+        return None
+
+    contour = max(contours, key=cv2.contourArea).astype(np.float32)
+    mapped = cv2.perspectiveTransform(contour, frame_to_reference)
+    if not np.all(np.isfinite(mapped)):
+        return None
+
+    height, width = reference_shape[:2]
+    mapped[:, 0, 0] = np.clip(mapped[:, 0, 0], 0, width - 1)
+    mapped[:, 0, 1] = np.clip(mapped[:, 0, 1], 0, height - 1)
+    perimeter = cv2.arcLength(mapped, True)
+    return cv2.approxPolyDP(mapped, max(1.0, perimeter * 0.002), True)
+
+
 class PatternQualityInspector:
     def __init__(self, reference: np.ndarray) -> None:
         if reference.ndim != 3 or reference.shape[2] != 3:
@@ -157,18 +190,27 @@ class PatternQualityInspector:
         return cls(reference)
 
     def inspect(self, frame: np.ndarray, cloth_mask: np.ndarray) -> str:
+        return self.inspect_with_location(frame, cloth_mask).warning
+
+    def inspect_with_location(
+        self,
+        frame: np.ndarray,
+        cloth_mask: np.ndarray,
+    ) -> PatternInspection:
         if cloth_mask.shape != frame.shape[:2]:
             raise ValueError(
                 "Die Tuchmaske muss dieselben Abmessungen wie das Kamerabild haben."
             )
         mask = np.uint8(cloth_mask > 0) * 255
         if cv2.countNonZero(mask) < 1000:
-            return "Tuchkontur nicht sicher erkannt"
+            return PatternInspection("Tuchkontur nicht sicher erkannt")
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         frame_points, frame_descriptors = self._sift.detectAndCompute(gray, mask)
         if frame_descriptors is None or len(frame_points) < 8:
-            return "Musterabgleich nicht moeglich - Muster fehlt moeglicherweise"
+            return PatternInspection(
+                "Musterabgleich nicht moeglich - Muster fehlt moeglicherweise"
+            )
 
         matcher = cv2.BFMatcher(cv2.NORM_L2)
         candidates = matcher.knnMatch(
@@ -237,13 +279,22 @@ class PatternQualityInspector:
                 frame_xy[inliers],
                 reference_xy[inliers],
             )
-            return compare_aligned_pattern(
-                frame,
-                valid_mask,
-                normalized_reference,
+            return PatternInspection(
+                warning=compare_aligned_pattern(
+                    frame,
+                    valid_mask,
+                    normalized_reference,
+                ),
+                reference_outline=map_mask_outline_to_reference(
+                    mask,
+                    homography,
+                    self.reference.shape,
+                ),
             )
 
-        return "Musterabgleich instabil - keine sichere Referenzzuordnung"
+        return PatternInspection(
+            "Musterabgleich instabil - keine sichere Referenzzuordnung"
+        )
 
     def _normalize_lighting(
         self,

@@ -3,6 +3,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 ApplicationWindow {
+    id: root
     visible: true
     width: 1180
     height: 720
@@ -134,109 +135,163 @@ ApplicationWindow {
                 }
             }
 
-            GroupBox {
+            ColumnLayout {
                 Layout.preferredWidth: 300
                 Layout.minimumWidth: 270
                 Layout.fillHeight: true
-                title: "Tuchmaße"
+                spacing: 8
 
-                ColumnLayout {
-                    anchors.fill: parent
-                    spacing: 6
+                GroupBox {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 155
+                    title: "Originalmuster"
 
-                    Label {
-                        Layout.fillWidth: true
-                        text: measurement.measurements.length + " erkannt"
-                        font.bold: true
-                    }
-
-                    Label {
-                        Layout.fillWidth: true
-                        text: measurement.idealDimensions
-                        font.pixelSize: 11
-                        wrapMode: Text.Wrap
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 4
-                        Label {
-                            text: "Tuch"
-                            Layout.preferredWidth: 66
-                            font.bold: true
-                        }
-                        Label {
-                            text: "Breite"
-                            Layout.fillWidth: true
-                            font.bold: true
-                        }
-                        Label {
-                            text: "Hoehe"
-                            Layout.fillWidth: true
-                            font.bold: true
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        height: 1
-                        color: "#9aa4b2"
-                    }
-
-                    ListView {
-                        id: measurementList
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
+                    ColumnLayout {
+                        anchors.fill: parent
                         spacing: 2
-                        model: measurement.measurements
 
-                        delegate: Rectangle {
-                            required property var modelData
-                            required property int index
-                            width: measurementList.width
-                            height: modelData.warning.length > 0 ? 66 : 34
-                            color: modelData.warning.length > 0
-                                ? "#ffe2e2"
-                                : (index % 2 === 0 ? "#eef2f7" : "#ffffff")
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Label {
+                                text: "Gruen: erkannter Bereich"
+                                font.pixelSize: 10
+                                Layout.fillWidth: true
+                            }
+                            Button {
+                                text: "Vergrößern"
+                                onClicked: patternDialog.open()
+                            }
+                        }
 
-                            ColumnLayout {
-                                anchors.fill: parent
-                                spacing: 0
+                        Image {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            source: measurement.patternUrl
+                            fillMode: Image.PreserveAspectFit
+                            cache: false
+                        }
+                    }
+                }
 
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 34
-                                    Layout.leftMargin: 4
-                                    Layout.rightMargin: 4
-                                    spacing: 4
+                Dialog {
+                    id: patternDialog
+                    title: "Originalmuster und erkannter Bereich"
+                    modal: true
+                    anchors.centerIn: Overlay.overlay
+                    width: Math.min(root.width * 0.9, 1500)
+                    height: root.height * 0.8
+                    standardButtons: Dialog.Close
 
-                                    Label {
-                                        text: modelData.name
-                                        Layout.preferredWidth: 66
-                                        elide: Text.ElideRight
-                                    }
-                                    Label {
-                                        text: modelData.width
+                    contentItem: Image {
+                        source: measurement.patternUrl
+                        fillMode: Image.PreserveAspectFit
+                        cache: false
+                    }
+                }
+
+                GroupBox {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    title: "Tuchmaße"
+
+                    ColumnLayout {
+                        anchors.fill: parent
+                        spacing: 6
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: measurement.measurements.length + " erkannt"
+                            font.bold: true
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            text: measurement.idealDimensions
+                            font.pixelSize: 11
+                            wrapMode: Text.Wrap
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 4
+                            Label {
+                                text: "Tuch"
+                                Layout.preferredWidth: 66
+                                font.bold: true
+                            }
+                            Label {
+                                text: "Breite"
+                                Layout.fillWidth: true
+                                font.bold: true
+                            }
+                            Label {
+                                text: "Hoehe"
+                                Layout.fillWidth: true
+                                font.bold: true
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: 1
+                            color: "#9aa4b2"
+                        }
+
+                        ListView {
+                            id: measurementList
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+                            spacing: 2
+                            model: measurement.measurements
+
+                            delegate: Rectangle {
+                                required property var modelData
+                                required property int index
+                                width: measurementList.width
+                                height: modelData.warning.length > 0 ? 66 : 34
+                                color: modelData.warning.length > 0
+                                    ? "#ffe2e2"
+                                    : (index % 2 === 0 ? "#eef2f7" : "#ffffff")
+
+                                ColumnLayout {
+                                    anchors.fill: parent
+                                    spacing: 0
+
+                                    RowLayout {
                                         Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                    }
-                                    Label {
-                                        text: modelData.height
-                                        Layout.fillWidth: true
-                                        elide: Text.ElideRight
-                                    }
-                                }
+                                        Layout.preferredHeight: 34
+                                        Layout.leftMargin: 4
+                                        Layout.rightMargin: 4
+                                        spacing: 4
 
-                                Label {
-                                    visible: modelData.warning.length > 0
-                                    text: "WARNUNG: " + modelData.warning
-                                    color: "#b00020"
-                                    font.bold: true
-                                    font.pixelSize: 11
-                                    Layout.fillWidth: true
-                                    Layout.leftMargin: 4
-                                    wrapMode: Text.Wrap
+                                        Label {
+                                            text: modelData.name
+                                            Layout.preferredWidth: 66
+                                            elide: Text.ElideRight
+                                        }
+                                        Label {
+                                            text: modelData.width
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                        }
+                                        Label {
+                                            text: modelData.height
+                                            Layout.fillWidth: true
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+
+                                    Label {
+                                        visible: modelData.warning.length > 0
+                                        text: "WARNUNG: " + modelData.warning
+                                        color: "#b00020"
+                                        font.bold: true
+                                        font.pixelSize: 11
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 4
+                                        wrapMode: Text.Wrap
+                                    }
                                 }
                             }
                         }
