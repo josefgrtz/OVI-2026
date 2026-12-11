@@ -8,7 +8,7 @@ ApplicationWindow {
     height: 720
     title: "Rechteckmessung mit OpenCV"
 
-    property int saturationThreshold: 45
+    property int backgroundThreshold: 25
     property int closingSize: 7
     property real areaValue: 0.01
 
@@ -38,18 +38,18 @@ ApplicationWindow {
                     onActivated: measurement.select_camera(currentText)
                 }
 
-                Label { text: "Farbsättigungsgrenzwert" }
+                Label { text: "Hintergrund-Kontrastgrenze" }
                 Slider {
                     Layout.fillWidth: true
-                    from: 0
-                    to: 150
-                    value: saturationThreshold
+                    from: 5
+                    to: 80
+                    value: backgroundThreshold
                     onMoved: {
-                        saturationThreshold = Math.round(value)
-                        measurement.set_saturation_threshold(saturationThreshold)
+                        backgroundThreshold = Math.round(value)
+                        measurement.set_background_threshold(backgroundThreshold)
                     }
                 }
-                Label { text: saturationThreshold.toString() }
+                Label { text: backgroundThreshold.toString() }
 
                 Label { text: "Lueckenschluss (px)" }
                 Slider {
@@ -123,7 +123,7 @@ ApplicationWindow {
                 GroupBox {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 220
-                    title: "Schwarz-Weiss-Maske"
+                    title: "Tuchkontur"
 
                     Image {
                         anchors.fill: parent
@@ -195,7 +195,7 @@ ApplicationWindow {
                             required property var modelData
                             required property int index
                             width: measurementList.width
-                            height: modelData.warning.length > 0 ? 56 : 34
+                            height: modelData.warning.length > 0 ? 66 : 34
                             color: modelData.warning.length > 0
                                 ? "#ffe2e2"
                                 : (index % 2 === 0 ? "#eef2f7" : "#ffffff")
@@ -236,6 +236,7 @@ ApplicationWindow {
                                     font.pixelSize: 11
                                     Layout.fillWidth: true
                                     Layout.leftMargin: 4
+                                    wrapMode: Text.Wrap
                                 }
                             }
                         }

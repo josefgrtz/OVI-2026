@@ -18,6 +18,7 @@ class QuadMeasurement:
     height_mm: Optional[float] = None
     distance_mm: Optional[float] = None
     depth_available: bool = False
+    quality_warning: str = ""
 
 
 def order_quad(points: np.ndarray) -> np.ndarray:
@@ -43,8 +44,8 @@ def fit_line_to_points(points: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     if len(points) < 2:
         raise RuntimeError("Zu wenige Punkte fuer eine Gerade")
     line = cv2.fitLine(points.astype(np.float32), cv2.DIST_L2, 0, 0.01, 0.01)
-    vx, vy = float(line[0]), float(line[1])
-    origin = np.array([float(line[2]), float(line[3])], dtype=np.float32)
+    vx, vy = float(line[0, 0]), float(line[1, 0])
+    origin = np.array([float(line[2, 0]), float(line[3, 0])], dtype=np.float32)
     direction = np.array([vx, vy], dtype=np.float32)
     return origin, direction
 
@@ -183,6 +184,53 @@ def find_objects(
     closing_size: int = 7,
 ) -> list[QuadMeasurement]:
     mask = segment_colored_object(frame, saturation_threshold, closing_size)
+    return _objects_from_mask(frame, mask, min_area_ratio)
+
+
+def segment_fabric(
+    frame: np.ndarray,
+    background_threshold: int = 25,
+    closing_size: int = 7,
+) -> np.ndarray:
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    border = np.concatenate(
+        (lab[0], lab[-1], lab[:, 0], lab[:, -1]),
+        axis=0,
+    )
+    background = np.median(border, axis=0).astype(np.float32)
+    difference = np.linalg.norm(lab.astype(np.float32) - background, axis=2)
+    mask = np.uint8(difference >= background_threshold) * 255
+
+    close_size = max(1, min(31, int(closing_size) | 1))
+    close_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (close_size, close_size),
+    )
+    open_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, open_kernel)
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled_mask = np.zeros_like(mask)
+    cv2.drawContours(filled_mask, contours, -1, 255, cv2.FILLED)
+    return filled_mask
+
+
+def find_fabric_objects(
+    frame: np.ndarray,
+    min_area_ratio: float,
+    closing_size: int = 7,
+    background_threshold: int = 25,
+) -> list[QuadMeasurement]:
+    mask = segment_fabric(frame, background_threshold, closing_size)
+    return _objects_from_mask(frame, mask, min_area_ratio)
+
+
+def _objects_from_mask(
+    frame: np.ndarray,
+    mask: np.ndarray,
+    min_area_ratio: float,
+) -> list[QuadMeasurement]:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     image_height, image_width = frame.shape[:2]
     image_area = image_height * image_width
@@ -312,7 +360,8 @@ def draw_measurements(
 
     for index, result in enumerate(measurements, start=1):
         quad = result.quad.astype(np.int32)
-        cv2.polylines(output, [quad], True, (0, 255, 0), 2)
+        color = (0, 0, 255) if result.quality_warning else (0, 255, 0)
+        cv2.polylines(output, [quad], True, color, 2)
         center = np.mean(quad, axis=0).astype(int)
         cv2.circle(output, tuple(center), 15, (0, 180, 0), -1)
         cv2.putText(
@@ -347,8 +396,16 @@ def open_camera(camera: str):
         align = rs.align(rs.stream.color)
         return pipeline, align, profile, rs
 
-    capture = cv2.VideoCapture(0)
+    # OpenCV usually assigns index 1 to an additional USB camera.
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    capture = cv2.VideoCapture(1, backend)
+    if capture.isOpened():
+        return capture, None, None, None
+    capture.release()
+
+    capture = cv2.VideoCapture(0, backend)
     if not capture.isOpened():
+        capture.release()
         raise RuntimeError("Keine Webcam konnte geoeffnet werden")
     return capture, None, None, None
 

@@ -1,3 +1,4 @@
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Optional, Protocol
 
@@ -5,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import Property, QTimer, QObject, Signal, Slot
 
 import rectangle_measurement as measurement
+import pattern_quality
 
 
 IDEAL_WIDTH_MM = 175.0
@@ -40,20 +42,24 @@ class MeasurementBackend:
     def __init__(
         self,
         camera_kind: str = "realsense",
-        saturation_threshold: int = 45,
         min_area_ratio: float = 0.01,
         closing_size: int = 7,
+        background_threshold: int = 25,
+        pattern_inspector: Optional[pattern_quality.PatternQualityInspector] = None,
     ) -> None:
         self.camera_kind = camera_kind
-        self.saturation_threshold = saturation_threshold
         self.min_area_ratio = min_area_ratio
         self.closing_size = closing_size
+        self.background_threshold = background_threshold
+        self.pattern_inspector = pattern_inspector
         self.camera = None
         self.align = None
         self.profile = None
         self.rs = None
 
     def open(self) -> None:
+        if self.pattern_inspector is None:
+            self.pattern_inspector = pattern_quality.PatternQualityInspector.from_pdf()
         self.camera, self.align, self.profile, self.rs = measurement.open_camera(
             self.camera_kind
         )
@@ -103,17 +109,28 @@ class MeasurementBackend:
                     error="Webcam konnte kein Bild liefern.",
                 )
 
-        mask = measurement.find_object_mask(
+        mask = measurement.segment_fabric(
             frame,
-            self.saturation_threshold,
+            self.background_threshold,
             self.closing_size,
         )
-        results = measurement.find_objects(
+        results = measurement.find_fabric_objects(
             frame,
-            self.saturation_threshold,
             self.min_area_ratio,
             self.closing_size,
+            self.background_threshold,
         )
+        if self.pattern_inspector is None:
+            return FrameResult(
+                frame=frame,
+                mask=mask,
+                error="Mustervorlage wurde nicht geladen.",
+            )
+        for result in results:
+            result.quality_warning = self.pattern_inspector.inspect(
+                frame,
+                result.mask,
+            )
         if self.camera_kind == "realsense" and depth_frame is not None:
             for result in results:
                 measured = measurement.realsense_measurement(
@@ -140,6 +157,61 @@ class FrameProvider(Protocol):
     def set_mask(self, mask: np.ndarray) -> None: ...
 
 
+class QualityWarningFilter:
+    def __init__(self, window_size: int = 5, confirmation_count: int = 3) -> None:
+        self._window_size = window_size
+        self._confirmation_count = confirmation_count
+        self._history: list[deque[frozenset[str]]] = []
+        self._confirmed: list[str] = []
+
+    def reset(self) -> None:
+        self._history.clear()
+        self._confirmed.clear()
+
+    def update(self, warnings: list[str]) -> list[str]:
+        if len(warnings) != len(self._history):
+            self.reset()
+            self._history = [
+                deque(maxlen=self._window_size)
+                for _ in warnings
+            ]
+            self._confirmed = ["" for _ in warnings]
+
+        for index, warning in enumerate(warnings):
+            categories = set()
+            if "Muster fehlt teilweise" in warning:
+                categories.add("missing")
+            if "Heller Strich im Muster erkannt" in warning:
+                categories.add("streak")
+            if warning and not categories:
+                categories.add("uncertain")
+            self._history[index].append(frozenset(categories))
+
+            counts = Counter(
+                category
+                for observed in self._history[index]
+                for category in observed
+            )
+            confirmed = []
+            if counts["missing"] >= self._confirmation_count:
+                confirmed.append("Muster fehlt teilweise")
+            if counts["streak"] >= self._confirmation_count:
+                confirmed.append("Heller Strich im Muster erkannt")
+            if (
+                not confirmed
+                and counts["uncertain"] >= self._confirmation_count
+            ):
+                confirmed.append("Musterabgleich instabil - Ergebnis unsicher")
+
+            clean_frames = sum(not observed for observed in self._history[index])
+            if confirmed:
+                self._confirmed[index] = "; ".join(confirmed)
+            elif clean_frames >= self._confirmation_count:
+                self._confirmed[index] = ""
+
+        return self._confirmed.copy()
+
+
 class MeasurementController(QObject):
     statusChanged = Signal(str)
     frameChanged = Signal()
@@ -155,6 +227,7 @@ class MeasurementController(QObject):
         self._status = "Kamera wird gestartet"
         self._measurements = []
         self._sequence = 0
+        self._quality_warning_filter = QualityWarningFilter()
 
     @Property(str, notify=statusChanged)
     def status(self) -> str:
@@ -191,12 +264,15 @@ class MeasurementController(QObject):
     @Slot(str, result=bool)
     def select_camera(self, camera_kind: str) -> bool:
         self._timer.stop()
+        self._quality_warning_filter.reset()
+        pattern_inspector = self._backend.pattern_inspector
         self._backend.close()
         self._backend = MeasurementBackend(
             camera_kind=camera_kind,
-            saturation_threshold=self._backend.saturation_threshold,
             min_area_ratio=self._backend.min_area_ratio,
             closing_size=self._backend.closing_size,
+            background_threshold=self._backend.background_threshold,
+            pattern_inspector=pattern_inspector,
         )
         try:
             self._backend.open()
@@ -210,8 +286,8 @@ class MeasurementController(QObject):
         return True
 
     @Slot(int)
-    def set_saturation_threshold(self, threshold: int) -> None:
-        self._backend.saturation_threshold = threshold
+    def set_background_threshold(self, threshold: int) -> None:
+        self._backend.background_threshold = threshold
 
     @Slot(float)
     def set_min_area_ratio(self, min_area_ratio: float) -> None:
@@ -243,9 +319,16 @@ class MeasurementController(QObject):
         self.frameChanged.emit()
 
         if frame_result.error:
+            self._quality_warning_filter.reset()
             self.set_status(frame_result.error)
             self.set_measurements([])
             return
+
+        filtered_warnings = self._quality_warning_filter.update(
+            [result.quality_warning for result in frame_result.measurements]
+        )
+        for result, warning in zip(frame_result.measurements, filtered_warnings):
+            result.quality_warning = warning
 
         displayed_measurements = []
         for index, result in enumerate(frame_result.measurements, start=1):
@@ -261,7 +344,11 @@ class MeasurementController(QObject):
                 if result.distance_mm is not None
                 else ""
             )
-            warning = dimension_warning(result.width_mm, result.height_mm)
+            warning_parts = [
+                dimension_warning(result.width_mm, result.height_mm),
+                result.quality_warning,
+            ]
+            warning = "; ".join(part for part in warning_parts if part)
             displayed_measurements.append(
                 {
                     "name": f"Tuch {index}",
@@ -275,7 +362,7 @@ class MeasurementController(QObject):
         self.set_measurements(displayed_measurements)
         if displayed_measurements:
             count = len(displayed_measurements)
-            noun = "Rechteck" if count == 1 else "Rechtecke"
+            noun = "Tuch" if count == 1 else "Tuecher"
             warnings = [
                 f"{item['name']}: {item['warning']}"
                 for item in displayed_measurements

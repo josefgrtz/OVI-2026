@@ -1,0 +1,43 @@
+import unittest
+
+from backend import QualityWarningFilter
+
+
+class QualityWarningFilterTests(unittest.TestCase):
+    def test_isolated_warning_does_not_flag_good_part(self) -> None:
+        warning_filter = QualityWarningFilter()
+        observed = [
+            warning_filter.update([""]),
+            warning_filter.update(["Muster fehlt teilweise"]),
+            warning_filter.update([""]),
+            warning_filter.update(["Musterabgleich nicht moeglich"]),
+            warning_filter.update([""]),
+        ]
+
+        self.assertEqual(observed, [[""], [""], [""], [""], [""]])
+
+    def test_persistent_defect_is_reported_and_cleared_after_clean_frames(self) -> None:
+        warning_filter = QualityWarningFilter()
+        missing = "Muster fehlt teilweise"
+
+        self.assertEqual(warning_filter.update([missing]), [""])
+        self.assertEqual(warning_filter.update([missing]), [""])
+        self.assertEqual(warning_filter.update([missing]), [missing])
+        self.assertEqual(warning_filter.update([""]), [missing])
+        self.assertEqual(warning_filter.update([""]), [missing])
+        self.assertEqual(warning_filter.update([""]), [""])
+
+    def test_persistent_match_failure_is_reported_as_uncertain(self) -> None:
+        warning_filter = QualityWarningFilter()
+        no_match = "Musterabgleich nicht moeglich"
+
+        self.assertEqual(warning_filter.update([no_match]), [""])
+        self.assertEqual(warning_filter.update([no_match]), [""])
+        self.assertEqual(
+            warning_filter.update([no_match]),
+            ["Musterabgleich instabil - Ergebnis unsicher"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
