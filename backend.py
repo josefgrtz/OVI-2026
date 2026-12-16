@@ -134,6 +134,7 @@ class MeasurementBackend:
                 result.mask,
             )
             result.quality_warning = inspection.warning
+            result.pattern_agreement = inspection.agreement
             if inspection.reference_outline is not None:
                 pattern_outlines.append(inspection.reference_outline)
         if self.camera_kind == "realsense" and depth_frame is not None:
@@ -193,6 +194,8 @@ class QualityWarningFilter:
                 categories.add("missing")
             if "Heller Strich im Muster erkannt" in warning:
                 categories.add("streak")
+            if "Musterabweichung" in warning:
+                categories.add("mismatch")
             if warning and not categories:
                 categories.add("uncertain")
             self._history[index].append(frozenset(categories))
@@ -207,6 +210,8 @@ class QualityWarningFilter:
                 confirmed.append("Muster fehlt teilweise")
             if counts["streak"] >= self._confirmation_count:
                 confirmed.append("Heller Strich im Muster erkannt")
+            if counts["mismatch"] >= self._confirmation_count:
+                confirmed.append("Musterabweichung erkannt")
             if (
                 not confirmed
                 and counts["uncertain"] >= self._confirmation_count
@@ -373,6 +378,11 @@ class MeasurementController(QObject):
                     "height": height,
                     "distance": distance,
                     "warning": warning,
+                    "agreement": (
+                        f"{result.pattern_agreement:.1f} %"
+                        if result.pattern_agreement is not None
+                        else ""
+                    ),
                 }
             )
 

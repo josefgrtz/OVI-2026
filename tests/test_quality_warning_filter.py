@@ -38,6 +38,17 @@ class QualityWarningFilterTests(unittest.TestCase):
             ["Musterabgleich instabil - Ergebnis unsicher"],
         )
 
+    def test_persistent_low_pattern_agreement_is_reported(self) -> None:
+        warning_filter = QualityWarningFilter()
+        mismatch = "Musterabweichung (98.0 %)"
+
+        self.assertEqual(warning_filter.update([mismatch]), [""])
+        self.assertEqual(warning_filter.update([mismatch]), [""])
+        self.assertEqual(
+            warning_filter.update([mismatch]),
+            ["Musterabweichung erkannt"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

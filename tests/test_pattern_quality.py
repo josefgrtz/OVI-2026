@@ -3,8 +3,11 @@ import unittest
 import numpy as np
 
 from pattern_quality import (
+    PATTERN_AGREEMENT_THRESHOLD,
+    _best_template_offset,
     compare_aligned_pattern,
     map_mask_outline_to_reference,
+    pattern_agreement_score,
 )
 from rectangle_measurement import find_fabric_objects, segment_fabric
 
@@ -43,6 +46,10 @@ class PatternComparisonTests(unittest.TestCase):
             compare_aligned_pattern(self.expected, self.mask, self.expected),
             "",
         )
+        self.assertEqual(
+            pattern_agreement_score(self.expected, self.mask, self.expected),
+            100.0,
+        )
 
     def test_white_patch_is_reported_as_missing_print(self) -> None:
         frame = self.expected.copy()
@@ -53,13 +60,14 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertIn("Muster fehlt teilweise", warning)
         self.assertNotIn("Heller Strich", warning)
 
-    def test_small_white_area_does_not_trigger_missing_print_warning(self) -> None:
+    def test_small_white_area_reduces_agreement_without_missing_print_warning(self) -> None:
         frame = self.expected.copy()
         frame[70:90, 100:130] = (255, 255, 255)
 
         warning = compare_aligned_pattern(frame, self.mask, self.expected)
 
-        self.assertEqual(warning, "")
+        self.assertNotIn("Muster fehlt teilweise", warning)
+        self.assertIn("Musterabweichung", warning)
 
     def test_long_bright_line_is_reported(self) -> None:
         frame = self.expected.copy()
@@ -69,6 +77,37 @@ class PatternComparisonTests(unittest.TestCase):
 
         self.assertIn("Heller Strich im Muster erkannt", warning)
         self.assertNotIn("Muster fehlt teilweise", warning)
+
+    def test_thin_bright_line_reduces_agreement_below_threshold(self) -> None:
+        frame = self.expected.copy()
+        frame[90:93, 25:215] = (255, 255, 255)
+
+        warning = compare_aligned_pattern(frame, self.mask, self.expected)
+
+        self.assertIn("Musterabweichung", warning)
+        self.assertLess(
+            pattern_agreement_score(frame, self.mask, self.expected),
+            PATTERN_AGREEMENT_THRESHOLD,
+        )
+
+    def test_template_matching_finds_best_translation(self) -> None:
+        rng = np.random.default_rng(42)
+        expected = np.zeros((80, 90, 3), dtype=np.uint8)
+        expected[18:58, 20:65] = rng.integers(
+            0,
+            256,
+            size=(40, 45, 3),
+            dtype=np.uint8,
+        )
+        frame = np.zeros_like(expected)
+        frame[15:55, 23:68] = expected[18:58, 20:65]
+        mask = np.zeros(expected.shape[:2], dtype=np.uint8)
+        mask[18:58, 20:65] = 255
+
+        self.assertEqual(
+            _best_template_offset(frame, expected, mask),
+            (3, -3),
+        )
 
     def test_cloth_outline_is_mapped_into_reference_coordinates(self) -> None:
         mask = np.zeros((100, 100), dtype=np.uint8)

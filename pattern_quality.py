@@ -14,12 +14,15 @@ MISSING_PRINT_EXPECTED_SATURATION_MIN = 65
 MISSING_PRINT_ACTUAL_SATURATION_MAX = 30
 MISSING_PRINT_LUMINANCE_DELTA_MIN = 25
 MISSING_PRINT_AREA_RATIO = 0.02
+PATTERN_AGREEMENT_THRESHOLD = 99.0
+PATTERN_COLOR_TOLERANCE = 12.0
 
 
 @dataclass
 class PatternInspection:
     warning: str
     reference_outline: Optional[np.ndarray] = None
+    agreement: Optional[float] = None
 
 
 def compare_aligned_pattern(
@@ -27,18 +30,59 @@ def compare_aligned_pattern(
     cloth_mask: np.ndarray,
     expected: np.ndarray,
 ) -> str:
+    return _analyze_aligned_pattern(frame, cloth_mask, expected)[0]
+
+
+def pattern_agreement_score(
+    frame: np.ndarray,
+    cloth_mask: np.ndarray,
+    expected: np.ndarray,
+) -> Optional[float]:
+    if frame.shape != expected.shape or cloth_mask.shape != frame.shape[:2]:
+        raise ValueError("Bild, Referenz und Tuchmaske muessen dieselben Abmessungen haben.")
+    cloth = cloth_mask > 0
+    if not np.any(cloth):
+        return None
+    actual_lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    expected_lab = cv2.cvtColor(expected, cv2.COLOR_BGR2LAB)
+    return _agreement_from_lab(actual_lab, expected_lab, cloth)
+
+
+def _agreement_from_lab(
+    actual_lab: np.ndarray,
+    expected_lab: np.ndarray,
+    cloth: np.ndarray,
+) -> float:
+    color_distance = np.linalg.norm(
+        actual_lab.astype(np.float32) - expected_lab.astype(np.float32),
+        axis=2,
+    )
+    pixel_error = np.clip(
+        (color_distance - PATTERN_COLOR_TOLERANCE) / (100.0 - PATTERN_COLOR_TOLERANCE),
+        0.0,
+        1.0,
+    )
+    return 100.0 * (1.0 - float(np.mean(pixel_error[cloth])))
+
+
+def _analyze_aligned_pattern(
+    frame: np.ndarray,
+    cloth_mask: np.ndarray,
+    expected: np.ndarray,
+) -> tuple[str, Optional[float]]:
     if frame.shape != expected.shape or cloth_mask.shape != frame.shape[:2]:
         raise ValueError("Bild, Referenz und Tuchmaske muessen dieselben Abmessungen haben.")
 
     cloth = cloth_mask > 0
     cloth_area = int(np.count_nonzero(cloth))
     if cloth_area == 0:
-        return "Tuchkontur nicht sicher erkannt"
+        return "Tuchkontur nicht sicher erkannt", None
 
     actual_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     expected_hsv = cv2.cvtColor(expected, cv2.COLOR_BGR2HSV)
     actual_lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
     expected_lab = cv2.cvtColor(expected, cv2.COLOR_BGR2LAB)
+    agreement = _agreement_from_lab(actual_lab, expected_lab, cloth)
 
     desaturated = (
         cloth
@@ -110,8 +154,43 @@ def compare_aligned_pattern(
         warnings.append("Muster fehlt teilweise")
     if has_streak:
         warnings.append("Heller Strich im Muster erkannt")
+    if agreement < PATTERN_AGREEMENT_THRESHOLD:
+        warnings.append(f"Musterabweichung ({agreement:.1f} %)")
 
-    return "; ".join(warnings)
+    return "; ".join(warnings), agreement
+
+
+def _best_template_offset(
+    frame: np.ndarray,
+    expected: np.ndarray,
+    valid_mask: np.ndarray,
+    search_radius: int = 8,
+) -> tuple[int, int]:
+    if frame.shape != expected.shape or valid_mask.shape != frame.shape[:2]:
+        raise ValueError("Bild, Referenz und Tuchmaske muessen dieselben Abmessungen haben.")
+
+    mask = np.uint8(valid_mask > 0) * 255
+    if cv2.countNonZero(mask) == 0:
+        return 0, 0
+
+    x, y, width, height = cv2.boundingRect(mask)
+    x0 = max(0, x - search_radius)
+    y0 = max(0, y - search_radius)
+    x1 = min(frame.shape[1], x + width + search_radius)
+    y1 = min(frame.shape[0], y + height + search_radius)
+
+    template = cv2.cvtColor(expected[y:y + height, x:x + width], cv2.COLOR_BGR2GRAY)
+    search = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    template_mask = mask[y:y + height, x:x + width]
+    scores = cv2.matchTemplate(
+        search,
+        template,
+        cv2.TM_SQDIFF_NORMED,
+        mask=template_mask,
+    )
+    scores = np.nan_to_num(scores, nan=1.0, posinf=1.0, neginf=1.0)
+    _, _, best_location, _ = cv2.minMaxLoc(scores)
+    return x0 + best_location[0] - x, y0 + best_location[1] - y
 
 
 def map_mask_outline_to_reference(
@@ -279,17 +358,48 @@ class PatternQualityInspector:
                 frame_xy[inliers],
                 reference_xy[inliers],
             )
-            return PatternInspection(
-                warning=compare_aligned_pattern(
-                    frame,
-                    valid_mask,
+            offset_x, offset_y = _best_template_offset(
+                frame,
+                normalized_reference,
+                valid_mask,
+            )
+            if offset_x or offset_y:
+                translation = np.float32(
+                    [[1, 0, offset_x], [0, 1, offset_y]]
+                )
+                normalized_reference = cv2.warpAffine(
                     normalized_reference,
-                ),
+                    translation,
+                    (width, height),
+                    flags=cv2.INTER_LINEAR,
+                )
+                valid_mask = cv2.warpAffine(
+                    valid_mask,
+                    translation,
+                    (width, height),
+                    flags=cv2.INTER_NEAREST,
+                )
+                homography = homography @ np.array(
+                    [
+                        [1, 0, -offset_x],
+                        [0, 1, -offset_y],
+                        [0, 0, 1],
+                    ],
+                    dtype=np.float64,
+                )
+            warning, agreement = _analyze_aligned_pattern(
+                frame,
+                valid_mask,
+                normalized_reference,
+            )
+            return PatternInspection(
+                warning=warning,
                 reference_outline=map_mask_outline_to_reference(
                     mask,
                     homography,
                     self.reference.shape,
                 ),
+                agreement=agreement,
             )
 
         return PatternInspection(

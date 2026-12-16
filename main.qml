@@ -249,7 +249,9 @@ ApplicationWindow {
                                 required property var modelData
                                 required property int index
                                 width: measurementList.width
-                                height: modelData.warning.length > 0 ? 66 : 34
+                                height: 34
+                                    + (modelData.agreement.length > 0 ? 20 : 0)
+                                    + (modelData.warning.length > 0 ? 32 : 0)
                                 color: modelData.warning.length > 0
                                     ? "#ffe2e2"
                                     : (index % 2 === 0 ? "#eef2f7" : "#ffffff")
@@ -280,6 +282,16 @@ ApplicationWindow {
                                             Layout.fillWidth: true
                                             elide: Text.ElideRight
                                         }
+                                    }
+
+                                    Label {
+                                        visible: modelData.agreement.length > 0
+                                        text: "Musteruebereinstimmung: " + modelData.agreement
+                                        color: "#334155"
+                                        font.pixelSize: 11
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 4
+                                        elide: Text.ElideRight
                                     }
 
                                     Label {

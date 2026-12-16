@@ -19,6 +19,7 @@ class QuadMeasurement:
     distance_mm: Optional[float] = None
     depth_available: bool = False
     quality_warning: str = ""
+    pattern_agreement: Optional[float] = None
 
 
 def order_quad(points: np.ndarray) -> np.ndarray:
