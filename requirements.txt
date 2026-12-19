@@ -2,3 +2,4 @@ numpy
 opencv-python
 PySide6
 pyrealsense2; platform_system == "Windows"
+pypylon; platform_system == "Windows"

@@ -1,13 +1,17 @@
 import unittest
+from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 from pattern_quality import (
     PATTERN_AGREEMENT_THRESHOLD,
     _best_template_offset,
+    _find_homography,
     compare_aligned_pattern,
     map_mask_outline_to_reference,
     pattern_agreement_score,
+    PatternQualityInspector,
 )
 from rectangle_measurement import find_fabric_objects, segment_fabric
 
@@ -51,6 +55,9 @@ class PatternComparisonTests(unittest.TestCase):
             100.0,
         )
 
+    def test_good_part_threshold_is_85_percent(self) -> None:
+        self.assertEqual(PATTERN_AGREEMENT_THRESHOLD, 85.0)
+
     def test_white_patch_is_reported_as_missing_print(self) -> None:
         frame = self.expected.copy()
         frame[50:100, 80:140] = (255, 255, 255)
@@ -60,14 +67,14 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertIn("Muster fehlt teilweise", warning)
         self.assertNotIn("Heller Strich", warning)
 
-    def test_small_white_area_reduces_agreement_without_missing_print_warning(self) -> None:
+    def test_small_white_area_is_accepted_at_85_percent_threshold(self) -> None:
         frame = self.expected.copy()
         frame[70:90, 100:130] = (255, 255, 255)
 
         warning = compare_aligned_pattern(frame, self.mask, self.expected)
 
         self.assertNotIn("Muster fehlt teilweise", warning)
-        self.assertIn("Musterabweichung", warning)
+        self.assertNotIn("Musterabweichung", warning)
 
     def test_long_bright_line_is_reported(self) -> None:
         frame = self.expected.copy()
@@ -78,9 +85,9 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertIn("Heller Strich im Muster erkannt", warning)
         self.assertNotIn("Muster fehlt teilweise", warning)
 
-    def test_thin_bright_line_reduces_agreement_below_threshold(self) -> None:
+    def test_large_saturated_color_patch_reduces_agreement_below_threshold(self) -> None:
         frame = self.expected.copy()
-        frame[90:93, 25:215] = (255, 255, 255)
+        frame[50:130, 70:170] = (255, 0, 0)
 
         warning = compare_aligned_pattern(frame, self.mask, self.expected)
 
@@ -127,6 +134,134 @@ class PatternComparisonTests(unittest.TestCase):
         points = outline.reshape(-1, 2)
         self.assertEqual(tuple(points.min(axis=0)), (110.0, 50.0))
         self.assertEqual(tuple(points.max(axis=0)), (140.0, 90.0))
+
+    def test_collapsed_outline_is_rejected(self) -> None:
+        mask = np.zeros((100, 100), dtype=np.uint8)
+        mask[20:81, 10:91] = 255
+        collapsed_homography = np.array(
+            [[1, 0, 0], [0, 0, 0], [0, 0, 1]],
+            dtype=np.float64,
+        )
+
+        outline = map_mask_outline_to_reference(
+            mask,
+            collapsed_homography,
+            (300, 300, 3),
+        )
+
+        self.assertIsNone(outline)
+
+    def test_homography_tries_multiple_ransac_calls(self) -> None:
+        frame_points = np.float32([[10, 10], [20, 10], [20, 20], [10, 20]])
+        reference_points = np.float32([[0, 0], [10, 0], [10, 10], [0, 10]])
+        valid = np.eye(3, dtype=np.float64)
+        inliers = np.ones((4, 1), dtype=np.uint8)
+        bad = np.full((3, 3), 1e18, dtype=np.float64)
+
+        with patch(
+            "pattern_quality.cv2.findHomography",
+            side_effect=[(bad, inliers)] * 9
+            + [(valid, inliers)],
+        ) as find_homography:
+            homography, _ = _find_homography(
+                frame_points,
+                reference_points,
+                4,
+            )
+
+        self.assertIs(homography, valid)
+        self.assertEqual(find_homography.call_count, 10)
+
+    def test_outline_keeps_validated_homography_after_template_offset(self) -> None:
+        reference = np.random.default_rng(7).integers(
+            0,
+            256,
+            size=(300, 400, 3),
+            dtype=np.uint8,
+        )
+        frame = reference.copy()
+        cloth_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+        cloth_mask[20:280, 20:380] = 255
+        validated_homography = np.eye(3, dtype=np.float64)
+        outline = np.array(
+            [[[20, 20]], [[380, 20]], [[380, 280]], [[20, 280]]],
+            dtype=np.float32,
+        )
+
+        def return_validated_homography(frame_points, *_):
+            return (
+                validated_homography,
+                np.ones((len(frame_points), 1), dtype=np.uint8),
+            )
+
+        with patch(
+            "pattern_quality._find_homography",
+            side_effect=return_validated_homography,
+        ), patch(
+            "pattern_quality._best_template_offset",
+            return_value=(8, 8),
+        ), patch(
+            "pattern_quality.map_mask_outline_to_reference",
+            return_value=outline,
+        ) as map_outline:
+            PatternQualityInspector(reference).inspect_with_location(
+                frame,
+                cloth_mask,
+            )
+
+        mapped_homography = map_outline.call_args.args[1]
+        np.testing.assert_array_equal(
+            mapped_homography,
+            validated_homography,
+        )
+
+    def test_inspector_maps_perspective_cloth_outline_to_reference(self) -> None:
+        rng = np.random.default_rng(7)
+        reference = rng.integers(
+            0,
+            256,
+            size=(300, 400, 3),
+            dtype=np.uint8,
+        )
+        reference[30:270, 30:370] = (
+            reference[30:270, 30:370] * 0.35
+            + np.array([180, 80, 40]) * 0.65
+        ).astype(np.uint8)
+        reference_to_frame = np.array(
+            [
+                [1.05, 0.08, 25.0],
+                [0.03, 0.95, 15.0],
+                [0.0002, 0.0001, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        frame = cv2.warpPerspective(
+            reference,
+            reference_to_frame,
+            (640, 480),
+        )
+        reference_corners = np.float32(
+            [[0, 0], [400, 0], [400, 300], [0, 300]]
+        )
+        frame_corners = cv2.perspectiveTransform(
+            reference_corners[None, ...],
+            reference_to_frame,
+        )[0].astype(np.int32)
+        cloth_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+        cv2.fillConvexPoly(cloth_mask, frame_corners, 255)
+
+        inspection = PatternQualityInspector(reference).inspect_with_location(
+            frame,
+            cloth_mask,
+        )
+
+        self.assertIsNotNone(inspection.reference_outline)
+        points = inspection.reference_outline.reshape(-1, 2)
+        self.assertGreater(cv2.contourArea(inspection.reference_outline), 100000)
+        self.assertLess(float(points.min(axis=0)[0]), 5.0)
+        self.assertLess(float(points.min(axis=0)[1]), 5.0)
+        self.assertGreater(float(points.max(axis=0)[0]), 395.0)
+        self.assertGreater(float(points.max(axis=0)[1]), 295.0)
 
 
 if __name__ == "__main__":

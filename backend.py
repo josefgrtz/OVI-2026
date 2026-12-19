@@ -30,6 +30,10 @@ def dimension_warning(width_mm: Optional[float], height_mm: Optional[float]) -> 
     return "; ".join(deviations)
 
 
+def part_classification(quality_warning: str) -> str:
+    return "Schlechtteil" if quality_warning else "Gutteil"
+
+
 @dataclass
 class FrameResult:
     frame: np.ndarray
@@ -37,6 +41,8 @@ class FrameResult:
     measurements: list[measurement.QuadMeasurement] = field(default_factory=list)
     error: Optional[str] = None
     pattern_outlines: list[np.ndarray] = field(default_factory=list)
+    depth_frame: Optional[object] = None
+    intrinsics: Optional[object] = None
 
 
 class MeasurementBackend:
@@ -75,7 +81,7 @@ class MeasurementBackend:
         self.camera = None
         self.align = None
 
-    def read_frame(self) -> FrameResult:
+    def read_camera_frame(self) -> FrameResult:
         if self.camera is None:
             return FrameResult(
                 frame=np.zeros((480, 640, 3), dtype=np.uint8),
@@ -107,9 +113,22 @@ class MeasurementBackend:
                 return FrameResult(
                     frame=np.zeros((480, 640, 3), dtype=np.uint8),
                     mask=np.zeros((480, 640), dtype=np.uint8),
-                    error="Webcam konnte kein Bild liefern.",
+                    error=(
+                        "Pylon-Kamera konnte kein Bild liefern."
+                        if self.camera_kind == "pylon"
+                        else "Webcam konnte kein Bild liefern."
+                    ),
                 )
 
+        return FrameResult(
+            frame=frame,
+            mask=np.zeros(frame.shape[:2], dtype=np.uint8),
+            depth_frame=depth_frame,
+            intrinsics=intrinsics,
+        )
+
+    def process_frame(self, frame_result: FrameResult) -> FrameResult:
+        frame = frame_result.frame
         mask = measurement.segment_fabric(
             frame,
             self.background_threshold,
@@ -137,12 +156,12 @@ class MeasurementBackend:
             result.pattern_agreement = inspection.agreement
             if inspection.reference_outline is not None:
                 pattern_outlines.append(inspection.reference_outline)
-        if self.camera_kind == "realsense" and depth_frame is not None:
+        if self.camera_kind == "realsense" and frame_result.depth_frame is not None:
             for result in results:
                 measured = measurement.realsense_measurement(
                     result.quad,
-                    depth_frame,
-                    intrinsics,
+                    frame_result.depth_frame,
+                    frame_result.intrinsics,
                 )
                 if measured is not None:
                     result.width_mm, result.height_mm, distance_m = measured
@@ -156,6 +175,21 @@ class MeasurementBackend:
             measurements=results,
             pattern_outlines=pattern_outlines,
         )
+
+    def read_frame(self) -> FrameResult:
+        frame_result = self.read_camera_frame()
+        if frame_result.error:
+            return frame_result
+        return self.process_frame(frame_result)
+
+
+def median_frames(frames: list[np.ndarray]) -> np.ndarray:
+    if not frames:
+        raise ValueError("Mindestens ein Bild ist fuer den Median erforderlich.")
+    shape = frames[0].shape
+    if any(frame.shape != shape for frame in frames):
+        raise ValueError("Alle Bilder fuer den Median muessen dieselben Abmessungen haben.")
+    return np.median(np.stack(frames), axis=0).astype(np.uint8)
 
 
 class FrameProvider(Protocol):
@@ -238,11 +272,13 @@ class MeasurementController(QObject):
         self._backend = MeasurementBackend()
         self._timer = QTimer(self)
         self._timer.setInterval(30)
-        self._timer.timeout.connect(self.update_frame)
+        self._timer.timeout.connect(self.update_live_frame)
         self._status = "Kamera wird gestartet"
         self._measurements = []
         self._sequence = 0
         self._quality_warning_filter = QualityWarningFilter()
+        self._median_frame_count = 5
+        self._overlay_measurements: list[measurement.QuadMeasurement] = []
 
     @Property(str, notify=statusChanged)
     def status(self) -> str:
@@ -284,6 +320,7 @@ class MeasurementController(QObject):
     def select_camera(self, camera_kind: str) -> bool:
         self._timer.stop()
         self._quality_warning_filter.reset()
+        self._overlay_measurements = []
         pattern_inspector = self._backend.pattern_inspector
         self._backend.close()
         self._backend = MeasurementBackend(
@@ -324,9 +361,57 @@ class MeasurementController(QObject):
         self._backend.close()
 
     @Slot()
-    def update_frame(self) -> None:
+    def update_live_frame(self) -> None:
         try:
-            frame_result = self._backend.read_frame()
+            frame_result = self._backend.read_camera_frame()
+        except Exception as error:
+            self._timer.stop()
+            self._backend.close()
+            self.set_status(str(error))
+            self.set_measurements([])
+            return
+
+        live_frame = (
+            measurement.draw_measurements(
+                frame_result.frame,
+                self._overlay_measurements,
+            )
+            if self._overlay_measurements
+            else frame_result.frame
+        )
+        self._provider.set_live(live_frame)
+        self._sequence += 1
+        self.frameChanged.emit()
+
+        if frame_result.error:
+            self.set_status(frame_result.error)
+            return
+
+    @Slot()
+    def detect(self) -> None:
+        captured_frames = []
+        last_result = None
+        self._overlay_measurements = []
+        try:
+            self.set_status(
+                f"Erkennung aus {self._median_frame_count} Frames wird gestartet"
+            )
+            for _ in range(self._median_frame_count):
+                frame_result = self._backend.read_camera_frame()
+                if frame_result.error:
+                    self.set_status(frame_result.error)
+                    self.set_measurements([])
+                    return
+                captured_frames.append(frame_result.frame)
+                last_result = frame_result
+
+            median_result = FrameResult(
+                frame=median_frames(captured_frames),
+                mask=np.zeros(captured_frames[0].shape[:2], dtype=np.uint8),
+                depth_frame=last_result.depth_frame,
+                intrinsics=last_result.intrinsics,
+            )
+            frame_result = self._backend.process_frame(median_result)
         except Exception as error:
             self._timer.stop()
             self._backend.close()
@@ -346,11 +431,7 @@ class MeasurementController(QObject):
             self.set_measurements([])
             return
 
-        filtered_warnings = self._quality_warning_filter.update(
-            [result.quality_warning for result in frame_result.measurements]
-        )
-        for result, warning in zip(frame_result.measurements, filtered_warnings):
-            result.quality_warning = warning
+        self._overlay_measurements = frame_result.measurements
 
         displayed_measurements = []
         for index, result in enumerate(frame_result.measurements, start=1):
@@ -378,6 +459,9 @@ class MeasurementController(QObject):
                     "height": height,
                     "distance": distance,
                     "warning": warning,
+                    "classification": part_classification(
+                        result.quality_warning
+                    ),
                     "agreement": (
                         f"{result.pattern_agreement:.1f} %"
                         if result.pattern_agreement is not None
@@ -390,14 +474,25 @@ class MeasurementController(QObject):
         if displayed_measurements:
             count = len(displayed_measurements)
             noun = "Tuch" if count == 1 else "Tuecher"
+            classifications = [
+                f"{item['name']}: {item['classification']}"
+                for item in displayed_measurements
+            ]
             warnings = [
                 f"{item['name']}: {item['warning']}"
                 for item in displayed_measurements
                 if item["warning"]
             ]
             if warnings:
-                self.set_status(f"{count} {noun} erkannt - WARNUNG: {' | '.join(warnings)}")
+                self.set_status(
+                    f"{count} {noun} erkannt - "
+                    f"{' | '.join(classifications)} - "
+                    f"WARNUNG: {' | '.join(warnings)}"
+                )
             else:
-                self.set_status(f"{count} {noun} erkannt")
+                self.set_status(
+                    f"{count} {noun} erkannt - "
+                    f"{' | '.join(classifications)}"
+                )
         else:
             self.set_status("Keine Rechtecke erkannt")

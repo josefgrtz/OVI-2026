@@ -14,7 +14,7 @@ MISSING_PRINT_EXPECTED_SATURATION_MIN = 65
 MISSING_PRINT_ACTUAL_SATURATION_MAX = 30
 MISSING_PRINT_LUMINANCE_DELTA_MIN = 25
 MISSING_PRINT_AREA_RATIO = 0.02
-PATTERN_AGREEMENT_THRESHOLD = 99.0
+PATTERN_AGREEMENT_THRESHOLD = 85.0
 PATTERN_COLOR_TOLERANCE = 12.0
 
 
@@ -215,7 +215,37 @@ def map_mask_outline_to_reference(
     mapped[:, 0, 0] = np.clip(mapped[:, 0, 0], 0, width - 1)
     mapped[:, 0, 1] = np.clip(mapped[:, 0, 1], 0, height - 1)
     perimeter = cv2.arcLength(mapped, True)
-    return cv2.approxPolyDP(mapped, max(1.0, perimeter * 0.002), True)
+    outline = cv2.approxPolyDP(mapped, max(1.0, perimeter * 0.002), True)
+    if len(outline) < 3 or cv2.contourArea(outline) <= 1.0:
+        return None
+    return outline
+
+
+def _find_homography(
+    frame_points: np.ndarray,
+    reference_points: np.ndarray,
+    min_inliers: int,
+) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+    for method in (cv2.RANSAC, cv2.USAC_MAGSAC):
+        for _ in range(10):
+            homography, inlier_mask = cv2.findHomography(
+                frame_points,
+                reference_points,
+                method,
+                4.0,
+                confidence=0.995,
+                maxIters=3000,
+            )
+            if homography is None or inlier_mask is None:
+                continue
+            if np.count_nonzero(inlier_mask.ravel()) < min_inliers:
+                continue
+            if not np.all(np.isfinite(homography)):
+                continue
+            if np.linalg.cond(homography) >= 1e12:
+                continue
+            return homography, inlier_mask
+    return None, None
 
 
 class PatternQualityInspector:
@@ -315,11 +345,10 @@ class PatternQualityInspector:
             reference_xy = np.float32(
                 [self._reference_points[match.trainIdx].pt for match in matches]
             )
-            homography, inlier_mask = cv2.findHomography(
+            homography, inlier_mask = _find_homography(
                 frame_xy,
                 reference_xy,
-                cv2.RANSAC,
-                4.0,
+                min_inliers,
             )
             if homography is None or inlier_mask is None:
                 continue
@@ -328,6 +357,7 @@ class PatternQualityInspector:
             if np.count_nonzero(inliers) < min_inliers:
                 continue
 
+            outline_homography = homography.copy()
             inlier_hull = cv2.convexHull(frame_xy[inliers])
             if cv2.contourArea(inlier_hull) < cloth_area * 0.05:
                 continue
@@ -396,7 +426,7 @@ class PatternQualityInspector:
                 warning=warning,
                 reference_outline=map_mask_outline_to_reference(
                     mask,
-                    homography,
+                    outline_homography,
                     self.reference.shape,
                 ),
                 agreement=agreement,

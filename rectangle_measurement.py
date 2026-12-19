@@ -379,6 +379,37 @@ def draw_measurements(
     return output
 
 
+class PylonCapture:
+    def __init__(self, camera, converter, pylon) -> None:
+        self._camera = camera
+        self._converter = converter
+        self._pylon = pylon
+
+    def read(self) -> Tuple[bool, np.ndarray]:
+        grab_result = self._camera.RetrieveResult(
+            1000,
+            self._pylon.TimeoutHandling_ThrowException,
+        )
+        try:
+            if not grab_result.GrabSucceeded():
+                raise RuntimeError(
+                    "Pylon-Grab fehlgeschlagen: "
+                    f"{grab_result.ErrorCode} {grab_result.ErrorDescription}"
+                )
+            image = self._converter.Convert(grab_result)
+            return True, image.GetArray().copy()
+        finally:
+            grab_result.Release()
+
+    def release(self) -> None:
+        try:
+            if self._camera.IsGrabbing():
+                self._camera.StopGrabbing()
+        finally:
+            if self._camera.IsOpen():
+                self._camera.Close()
+
+
 def open_camera(camera: str):
     if camera == "realsense":
         try:
@@ -396,6 +427,35 @@ def open_camera(camera: str):
         profile = pipeline.start(config)
         align = rs.align(rs.stream.color)
         return pipeline, align, profile, rs
+
+    if camera == "pylon":
+        try:
+            from pypylon import pylon
+        except ImportError as error:
+            raise RuntimeError(
+                "pypylon ist nicht installiert. Installiere mit "
+                "'py -m pip install pypylon'"
+            ) from error
+
+        pylon_camera = None
+        try:
+            device = pylon.TlFactory.GetInstance().CreateFirstDevice()
+            pylon_camera = pylon.InstantCamera(device)
+            pylon_camera.Open()
+            converter = pylon.ImageFormatConverter()
+            converter.OutputPixelFormat = pylon.PixelType_BGR8packed
+            converter.OutputBitAlignment.Value = pylon.OutputBitAlignment_MsbAligned
+            pylon_camera.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
+        except Exception as error:
+            if pylon_camera is not None and pylon_camera.IsOpen():
+                pylon_camera.Close()
+            raise RuntimeError(
+                f"Pylon-Kamera konnte nicht gestartet werden: {error}"
+            ) from error
+        return PylonCapture(pylon_camera, converter, pylon), None, None, None
+
+    if camera != "webcam":
+        raise ValueError(f"Unbekannter Kameratyp: {camera}")
 
     # OpenCV usually assigns index 1 to an additional USB camera.
     backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
@@ -415,7 +475,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Dunkles Rechteck segmentieren und Breite/Hoehe messen"
     )
-    parser.add_argument("--camera", choices=["realsense", "webcam"], default="realsense")
+    parser.add_argument(
+        "--camera",
+        choices=["realsense", "webcam", "pylon"],
+        default="realsense",
+    )
     parser.add_argument(
         "--saturation-threshold",
         type=int,

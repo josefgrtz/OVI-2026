@@ -1,6 +1,8 @@
 import unittest
 
-from backend import QualityWarningFilter
+import numpy as np
+
+from backend import QualityWarningFilter, median_frames, part_classification
 
 
 class QualityWarningFilterTests(unittest.TestCase):
@@ -47,6 +49,32 @@ class QualityWarningFilterTests(unittest.TestCase):
         self.assertEqual(
             warning_filter.update([mismatch]),
             ["Musterabweichung erkannt"],
+        )
+
+
+class MedianFramesTests(unittest.TestCase):
+    def test_median_uses_middle_value_for_each_pixel(self) -> None:
+        frames = [
+            np.full((2, 3, 3), 10, dtype=np.uint8),
+            np.full((2, 3, 3), 30, dtype=np.uint8),
+            np.full((2, 3, 3), 20, dtype=np.uint8),
+            np.full((2, 3, 3), 100, dtype=np.uint8),
+            np.full((2, 3, 3), 40, dtype=np.uint8),
+        ]
+
+        result = median_frames(frames)
+
+        np.testing.assert_array_equal(result, np.full((2, 3, 3), 30))
+
+
+class PartClassificationTests(unittest.TestCase):
+    def test_empty_quality_warning_is_good_part(self) -> None:
+        self.assertEqual(part_classification(""), "Gutteil")
+
+    def test_quality_warning_is_bad_part(self) -> None:
+        self.assertEqual(
+            part_classification("Musterabweichung (82.0 %)"),
+            "Schlechtteil",
         )
 
 

@@ -35,8 +35,20 @@ ApplicationWindow {
                 ComboBox {
                     id: cameraCombo
                     Layout.fillWidth: true
-                    model: ["realsense", "webcam"]
-                    onActivated: measurement.select_camera(currentText)
+                    model: [
+                        { label: "realsense", kind: "realsense" },
+                        { label: "webcam", kind: "webcam" },
+                        { label: "pylon (Industriekamera)", kind: "pylon" }
+                    ]
+                    textRole: "label"
+                    valueRole: "kind"
+                    onActivated: measurement.select_camera(currentValue)
+                }
+
+                Button {
+                    Layout.fillWidth: true
+                    text: "Erkennung starten"
+                    onClicked: measurement.detect()
                 }
 
                 Label { text: "Hintergrund-Kontrastgrenze" }
@@ -251,6 +263,7 @@ ApplicationWindow {
                                 width: measurementList.width
                                 height: 34
                                     + (modelData.agreement.length > 0 ? 20 : 0)
+                                    + 20
                                     + (modelData.warning.length > 0 ? 32 : 0)
                                 color: modelData.warning.length > 0
                                     ? "#ffe2e2"
@@ -292,6 +305,17 @@ ApplicationWindow {
                                         Layout.fillWidth: true
                                         Layout.leftMargin: 4
                                         elide: Text.ElideRight
+                                    }
+
+                                    Label {
+                                        text: "Bewertung: " + modelData.classification
+                                        color: modelData.classification === "Gutteil"
+                                            ? "#15803d"
+                                            : "#b00020"
+                                        font.bold: true
+                                        font.pixelSize: 11
+                                        Layout.fillWidth: true
+                                        Layout.leftMargin: 4
                                     }
 
                                     Label {
