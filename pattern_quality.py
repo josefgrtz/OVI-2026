@@ -10,12 +10,26 @@ from PySide6.QtPdf import QPdfDocument
 
 
 DEFAULT_PATTERN_PATH = Path(__file__).resolve().parent / "assets" / "pattern_reference.pdf"
+GOOD_EXAMPLE_FOLDER = Path(__file__).resolve().parent / "Tücher"
 MISSING_PRINT_EXPECTED_SATURATION_MIN = 65
 MISSING_PRINT_ACTUAL_SATURATION_MAX = 30
 MISSING_PRINT_LUMINANCE_DELTA_MIN = 25
 MISSING_PRINT_AREA_RATIO = 0.02
-PATTERN_AGREEMENT_THRESHOLD = 85.0
+PATTERN_AGREEMENT_THRESHOLD = 95.0
 PATTERN_COLOR_TOLERANCE = 12.0
+PATTERN_ROW_SATURATION_THRESHOLD = 0.15
+
+
+def _load_good_example_references() -> list[np.ndarray]:
+    references = []
+    for path in sorted(GOOD_EXAMPLE_FOLDER.glob("Gutteil *.bmp")):
+        reference = cv2.imdecode(
+            np.fromfile(str(path), dtype=np.uint8),
+            cv2.IMREAD_COLOR,
+        )
+        if reference is not None:
+            references.append(reference)
+    return references
 
 
 @dataclass
@@ -23,6 +37,95 @@ class PatternInspection:
     warning: str
     reference_outline: Optional[np.ndarray] = None
     agreement: Optional[float] = None
+    pattern_coverage: Optional[float] = None
+
+
+def detect_pattern_region(
+    frame: np.ndarray,
+    cloth_mask: np.ndarray,
+) -> tuple[np.ndarray, float, str]:
+    if frame.shape[:2] != cloth_mask.shape:
+        raise ValueError("Bild und Tuchmaske muessen dieselben Abmessungen haben.")
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    saturated = hsv[:, :, 1] >= MISSING_PRINT_EXPECTED_SATURATION_MIN
+    cloth = cloth_mask > 0
+    row_ratios = np.zeros(frame.shape[0], dtype=np.float32)
+    for row in range(frame.shape[0]):
+        cloth_pixels = int(np.count_nonzero(cloth[row]))
+        if cloth_pixels:
+            row_ratios[row] = (
+                float(np.count_nonzero(saturated[row] & cloth[row]))
+                / cloth_pixels
+            )
+
+    pattern_rows = np.flatnonzero(
+        row_ratios >= PATTERN_ROW_SATURATION_THRESHOLD
+    )
+    pattern_region = np.zeros_like(cloth_mask, dtype=np.uint8)
+    if len(pattern_rows) == 0:
+        return pattern_region, 0.0, "none"
+
+    runs = np.split(
+        pattern_rows,
+        np.where(np.diff(pattern_rows) > 1)[0] + 1,
+    )
+    pattern_run = max(runs, key=len)
+    minimum_run_length = max(3, round(frame.shape[0] * 0.10))
+    if len(pattern_run) < minimum_run_length:
+        return pattern_region, 0.0, "none"
+
+    first = int(pattern_run[0])
+    last = int(pattern_run[-1])
+    height = frame.shape[0]
+    if first <= max(2, round(height * 0.02)):
+        pattern_start = 0
+        pattern_end = last + 1
+        edge = "top"
+    elif last >= height - max(3, round(height * 0.02)):
+        pattern_start = first
+        pattern_end = height
+        edge = "bottom"
+    else:
+        pattern_start = first
+        pattern_end = last + 1
+        edge = "middle"
+
+    pattern_region[pattern_start:pattern_end] = cloth_mask[
+        pattern_start:pattern_end
+    ]
+    coverage = (
+        float(cv2.countNonZero(pattern_region))
+        / max(1.0, float(cv2.countNonZero(cloth_mask)))
+    )
+    return pattern_region, coverage, edge
+
+
+def pattern_region_outline(
+    reference_shape: tuple[int, ...],
+    coverage: float,
+    edge: str,
+) -> Optional[np.ndarray]:
+    if coverage <= 0.0 or edge == "none":
+        return None
+
+    height, width = reference_shape[:2]
+    pattern_height = max(1, round((height - 1) * min(1.0, coverage)))
+    if edge == "bottom":
+        y0 = height - 1 - pattern_height
+        y1 = height - 1
+    else:
+        y0 = 0
+        y1 = pattern_height
+    return np.array(
+        [
+            [[0, y0]],
+            [[width - 1, y0]],
+            [[width - 1, y1]],
+            [[0, y1]],
+        ],
+        dtype=np.float32,
+    )
 
 
 def compare_aligned_pattern(
@@ -249,13 +352,18 @@ def _find_homography(
 
 
 class PatternQualityInspector:
-    def __init__(self, reference: np.ndarray) -> None:
+    def __init__(
+        self,
+        reference: np.ndarray,
+        matching_inspectors: Optional[list["PatternQualityInspector"]] = None,
+    ) -> None:
         if reference.ndim != 3 or reference.shape[2] != 3:
             raise ValueError("Die Mustervorlage muss ein BGR-Farbbild sein.")
         if reference.size == 0:
             raise ValueError("Die Mustervorlage ist leer.")
 
         self.reference = reference.copy()
+        self._matching_inspectors = matching_inspectors or []
         self._sift = cv2.SIFT_create(nfeatures=2500)
         reference_gray = cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY)
         self._reference_points, self._reference_descriptors = self._sift.detectAndCompute(
@@ -264,6 +372,35 @@ class PatternQualityInspector:
         )
         if self._reference_descriptors is None or len(self._reference_points) < 8:
             raise ValueError("In der Mustervorlage wurden zu wenige Merkmale gefunden.")
+
+        max_match_dimension = 640
+        scale = min(
+            1.0,
+            max_match_dimension / max(self.reference.shape[:2]),
+        )
+        match_width = max(1, round(self.reference.shape[1] * scale))
+        match_height = max(1, round(self.reference.shape[0] * scale))
+        self._matching_reference = cv2.resize(
+            self.reference,
+            (match_width, match_height),
+            interpolation=cv2.INTER_AREA,
+        )
+        self._matching_sift = cv2.SIFT_create(nfeatures=2500)
+        matching_gray = cv2.cvtColor(
+            self._matching_reference,
+            cv2.COLOR_BGR2GRAY,
+        )
+        (
+            self._matching_reference_points,
+            self._matching_reference_descriptors,
+        ) = self._matching_sift.detectAndCompute(matching_gray, None)
+        if (
+            self._matching_reference_descriptors is None
+            or len(self._matching_reference_points) < 8
+        ):
+            raise ValueError(
+                "In der verkleinerten Mustervorlage wurden zu wenige Merkmale gefunden."
+            )
 
     @classmethod
     def from_pdf(
@@ -296,7 +433,12 @@ class PatternQualityInspector:
         ).reshape((rgb.height(), rgb.bytesPerLine()))
         rgb_pixels = pixels[:, : rgb.width() * 3].reshape((rgb.height(), rgb.width(), 3))
         reference = cv2.cvtColor(rgb_pixels, cv2.COLOR_RGB2BGR)
-        return cls(reference)
+        inspector = cls(reference)
+        inspector._matching_inspectors = [
+            cls(candidate)
+            for candidate in _load_good_example_references()
+        ]
+        return inspector
 
     def inspect(self, frame: np.ndarray, cloth_mask: np.ndarray) -> str:
         return self.inspect_with_location(frame, cloth_mask).warning
@@ -314,21 +456,77 @@ class PatternQualityInspector:
         if cv2.countNonZero(mask) < 1000:
             return PatternInspection("Tuchkontur nicht sicher erkannt")
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        frame_points, frame_descriptors = self._sift.detectAndCompute(gray, mask)
+        _, coverage, edge = detect_pattern_region(frame, mask)
+        outline = pattern_region_outline(
+            self.reference.shape,
+            coverage,
+            edge,
+        )
+        if coverage <= 0.05:
+            return PatternInspection(
+                "Muster fehlt vollstaendig",
+                agreement=0.0,
+                pattern_coverage=coverage,
+            )
+        if coverage < 0.98:
+            return PatternInspection(
+                "Muster fehlt teilweise",
+                reference_outline=outline,
+                agreement=100.0 * coverage,
+                pattern_coverage=coverage,
+            )
+
+        if self._matching_inspectors:
+            candidate_inspections = [
+                candidate.inspect_with_location(frame, mask)
+                for candidate in self._matching_inspectors
+            ]
+            matched = [
+                inspection
+                for inspection in candidate_inspections
+                if inspection.agreement is not None
+            ]
+            if matched:
+                best = max(matched, key=lambda inspection: inspection.agreement)
+                return PatternInspection(
+                    warning=best.warning,
+                    reference_outline=outline,
+                    agreement=best.agreement,
+                    pattern_coverage=coverage,
+                )
+
+        match_width = self._matching_reference.shape[1]
+        match_height = self._matching_reference.shape[0]
+        match_frame = cv2.resize(
+            frame,
+            (match_width, match_height),
+            interpolation=cv2.INTER_AREA,
+        )
+        match_mask = cv2.resize(
+            mask,
+            (match_width, match_height),
+            interpolation=cv2.INTER_NEAREST,
+        )
+        gray = cv2.cvtColor(match_frame, cv2.COLOR_BGR2GRAY)
+        frame_points, frame_descriptors = self._matching_sift.detectAndCompute(
+            gray,
+            match_mask,
+        )
         if frame_descriptors is None or len(frame_points) < 8:
             return PatternInspection(
-                "Musterabgleich nicht moeglich - Muster fehlt moeglicherweise"
+                "Musterabgleich nicht moeglich - Muster fehlt moeglicherweise",
+                reference_outline=outline,
+                pattern_coverage=coverage,
             )
 
         matcher = cv2.BFMatcher(cv2.NORM_L2)
         candidates = matcher.knnMatch(
             frame_descriptors,
-            self._reference_descriptors,
+            self._matching_reference_descriptors,
             k=2,
         )
-        cloth_area = cv2.countNonZero(mask)
-        height, width = frame.shape[:2]
+        cloth_area = cv2.countNonZero(match_mask)
+        height, width = match_frame.shape[:2]
         for ratio_threshold, min_inliers in ((0.75, 8), (0.90, 7)):
             matches = [
                 pair[0]
@@ -343,7 +541,10 @@ class PatternQualityInspector:
                 [frame_points[match.queryIdx].pt for match in matches]
             )
             reference_xy = np.float32(
-                [self._reference_points[match.trainIdx].pt for match in matches]
+                [
+                    self._matching_reference_points[match.trainIdx].pt
+                    for match in matches
+                ]
             )
             homography, inlier_mask = _find_homography(
                 frame_xy,
@@ -357,7 +558,6 @@ class PatternQualityInspector:
             if np.count_nonzero(inliers) < min_inliers:
                 continue
 
-            outline_homography = homography.copy()
             inlier_hull = cv2.convexHull(frame_xy[inliers])
             if cv2.contourArea(inlier_hull) < cloth_area * 0.05:
                 continue
@@ -367,29 +567,34 @@ class PatternQualityInspector:
             except np.linalg.LinAlgError:
                 continue
             expected = cv2.warpPerspective(
-                self.reference,
+                self._matching_reference,
                 source_to_frame,
                 (width, height),
                 flags=cv2.INTER_LINEAR,
             )
             reference_coverage = cv2.warpPerspective(
-                np.full(self.reference.shape[:2], 255, dtype=np.uint8),
+                np.full(
+                    self._matching_reference.shape[:2],
+                    255,
+                    dtype=np.uint8,
+                ),
                 source_to_frame,
                 (width, height),
                 flags=cv2.INTER_NEAREST,
             )
-            valid_mask = cv2.bitwise_and(mask, reference_coverage)
+            valid_mask = cv2.bitwise_and(match_mask, reference_coverage)
             if cv2.countNonZero(valid_mask) < cloth_area * 0.90:
                 continue
 
             normalized_reference = self._normalize_lighting(
-                frame,
+                match_frame,
                 expected,
                 frame_xy[inliers],
                 reference_xy[inliers],
+                self._matching_reference,
             )
             offset_x, offset_y = _best_template_offset(
-                frame,
+                match_frame,
                 normalized_reference,
                 valid_mask,
             )
@@ -418,22 +623,21 @@ class PatternQualityInspector:
                     dtype=np.float64,
                 )
             warning, agreement = _analyze_aligned_pattern(
-                frame,
+                match_frame,
                 valid_mask,
                 normalized_reference,
             )
             return PatternInspection(
                 warning=warning,
-                reference_outline=map_mask_outline_to_reference(
-                    mask,
-                    outline_homography,
-                    self.reference.shape,
-                ),
+                reference_outline=outline,
                 agreement=agreement,
+                pattern_coverage=coverage,
             )
 
         return PatternInspection(
-            "Musterabgleich instabil - keine sichere Referenzzuordnung"
+            "Musterabgleich instabil - keine sichere Referenzzuordnung",
+            reference_outline=outline,
+            pattern_coverage=coverage,
         )
 
     def _normalize_lighting(
@@ -442,6 +646,7 @@ class PatternQualityInspector:
         expected: np.ndarray,
         frame_points: np.ndarray,
         reference_points: np.ndarray,
+        reference: np.ndarray,
     ) -> np.ndarray:
         frame_xy = np.clip(
             np.rint(frame_points).astype(int),
@@ -451,10 +656,10 @@ class PatternQualityInspector:
         reference_xy = np.clip(
             np.rint(reference_points).astype(int),
             [0, 0],
-            [self.reference.shape[1] - 1, self.reference.shape[0] - 1],
+            [reference.shape[1] - 1, reference.shape[0] - 1],
         )
         actual_samples = frame[frame_xy[:, 1], frame_xy[:, 0]].astype(np.float32)
-        expected_samples = self.reference[
+        expected_samples = reference[
             reference_xy[:, 1],
             reference_xy[:, 0],
         ].astype(np.float32)

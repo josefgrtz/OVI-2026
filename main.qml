@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 ApplicationWindow {
@@ -49,6 +50,27 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     text: "Erkennung starten"
                     onClicked: measurement.detect()
+                }
+
+                Label {
+                    text: "Beispielbilder"
+                    font.bold: true
+                }
+                ComboBox {
+                    id: exampleCombo
+                    Layout.fillWidth: true
+                    model: measurement.exampleImages
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: "Beispielbild untersuchen"
+                    enabled: exampleCombo.currentIndex >= 0
+                    onClicked: measurement.detect_example(exampleCombo.currentIndex)
+                }
+                Button {
+                    Layout.fillWidth: true
+                    text: "Bilddatei oeffnen"
+                    onClicked: fileDialog.open()
                 }
 
                 Label { text: "Hintergrund-Kontrastgrenze" }
@@ -335,6 +357,17 @@ ApplicationWindow {
                 }
             }
         }
+    }
+
+    FileDialog {
+        id: fileDialog
+        title: "Beispielbild auswählen"
+        nameFilters: [
+            "BMP (*.bmp)",
+            "Bilder (*.bmp *.png *.jpg *.jpeg)",
+            "Alle Dateien (*)"
+        ]
+        onAccepted: measurement.detect_file(selectedFile.toString())
     }
 
     onClosing: measurement.shutdown()

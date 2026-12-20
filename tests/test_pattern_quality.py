@@ -9,6 +9,7 @@ from pattern_quality import (
     _best_template_offset,
     _find_homography,
     compare_aligned_pattern,
+    detect_pattern_region,
     map_mask_outline_to_reference,
     pattern_agreement_score,
     PatternQualityInspector,
@@ -37,6 +38,24 @@ class FabricSegmentationTests(unittest.TestCase):
         self.assertEqual(len(objects), 1)
         self.assertGreater(objects[0].width_px, 200)
 
+    def test_non_rectangular_contour_is_returned_with_shape_warning(self) -> None:
+        frame = np.full((300, 400, 3), 20, dtype=np.uint8)
+        points = np.array(
+            [[80, 60], [320, 60], [350, 240], [200, 280], [50, 220]],
+            dtype=np.int32,
+        )
+        cv2.fillConvexPoly(frame, points, (30, 70, 180))
+
+        objects = find_fabric_objects(
+            frame,
+            min_area_ratio=0.01,
+            closing_size=7,
+            background_threshold=25,
+        )
+
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(objects[0].shape_warning, "Kontur ist nicht rechteckig")
+
 
 class PatternComparisonTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -55,8 +74,8 @@ class PatternComparisonTests(unittest.TestCase):
             100.0,
         )
 
-    def test_good_part_threshold_is_85_percent(self) -> None:
-        self.assertEqual(PATTERN_AGREEMENT_THRESHOLD, 85.0)
+    def test_good_part_threshold_is_95_percent(self) -> None:
+        self.assertEqual(PATTERN_AGREEMENT_THRESHOLD, 95.0)
 
     def test_white_patch_is_reported_as_missing_print(self) -> None:
         frame = self.expected.copy()
@@ -172,7 +191,7 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertIs(homography, valid)
         self.assertEqual(find_homography.call_count, 10)
 
-    def test_outline_keeps_validated_homography_after_template_offset(self) -> None:
+    def test_reference_outline_is_rectangle_after_template_offset(self) -> None:
         reference = np.random.default_rng(7).integers(
             0,
             256,
@@ -183,11 +202,6 @@ class PatternComparisonTests(unittest.TestCase):
         cloth_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
         cloth_mask[20:280, 20:380] = 255
         validated_homography = np.eye(3, dtype=np.float64)
-        outline = np.array(
-            [[[20, 20]], [[380, 20]], [[380, 280]], [[20, 280]]],
-            dtype=np.float32,
-        )
-
         def return_validated_homography(frame_points, *_):
             return (
                 validated_homography,
@@ -200,20 +214,15 @@ class PatternComparisonTests(unittest.TestCase):
         ), patch(
             "pattern_quality._best_template_offset",
             return_value=(8, 8),
-        ), patch(
-            "pattern_quality.map_mask_outline_to_reference",
-            return_value=outline,
-        ) as map_outline:
-            PatternQualityInspector(reference).inspect_with_location(
+        ):
+            inspection = PatternQualityInspector(reference).inspect_with_location(
                 frame,
                 cloth_mask,
             )
 
-        mapped_homography = map_outline.call_args.args[1]
-        np.testing.assert_array_equal(
-            mapped_homography,
-            validated_homography,
-        )
+        points = inspection.reference_outline.reshape(-1, 2)
+        np.testing.assert_array_equal(points.min(axis=0), [0, 0])
+        np.testing.assert_array_equal(points.max(axis=0), [399, 299])
 
     def test_inspector_maps_perspective_cloth_outline_to_reference(self) -> None:
         rng = np.random.default_rng(7)
@@ -262,6 +271,55 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertLess(float(points.min(axis=0)[1]), 5.0)
         self.assertGreater(float(points.max(axis=0)[0]), 395.0)
         self.assertGreater(float(points.max(axis=0)[1]), 295.0)
+
+
+class PatternRegionTests(unittest.TestCase):
+    def test_partial_pattern_region_starts_at_long_edge(self) -> None:
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        frame[:100] = (0, 255, 0)
+        mask = np.full((200, 300), 255, dtype=np.uint8)
+
+        region, coverage, edge = detect_pattern_region(frame, mask)
+
+        self.assertEqual(edge, "top")
+        self.assertAlmostEqual(coverage, 0.5)
+        self.assertEqual(np.count_nonzero(region[:100]), 30000)
+        self.assertEqual(np.count_nonzero(region[100:]), 0)
+
+    def test_white_cloth_has_no_pattern_region(self) -> None:
+        frame = np.full((200, 300, 3), 255, dtype=np.uint8)
+        mask = np.full((200, 300), 255, dtype=np.uint8)
+
+        region, coverage, edge = detect_pattern_region(frame, mask)
+
+        self.assertEqual(edge, "none")
+        self.assertEqual(coverage, 0.0)
+        self.assertEqual(np.count_nonzero(region), 0)
+
+    def test_matching_uses_reference_content_without_filename_labels(self) -> None:
+        reference = np.random.default_rng(7).integers(
+            0,
+            256,
+            size=(300, 400, 3),
+            dtype=np.uint8,
+        )
+        frame = reference.copy()
+        mask = np.full((300, 400), 255, dtype=np.uint8)
+        candidate = PatternQualityInspector(reference)
+        inspector = PatternQualityInspector(
+            reference,
+            matching_inspectors=[candidate],
+        )
+
+        good = inspector.inspect_with_location(frame, mask)
+        bad = reference.copy()
+        bad[50:250, 50:350] = (255, 255, 255)
+        bad_result = inspector.inspect_with_location(bad, mask)
+
+        self.assertEqual(good.warning, "")
+        self.assertEqual(good.agreement, 100.0)
+        self.assertIn("Musterabweichung", bad_result.warning)
+        self.assertLess(bad_result.agreement, PATTERN_AGREEMENT_THRESHOLD)
 
 
 if __name__ == "__main__":

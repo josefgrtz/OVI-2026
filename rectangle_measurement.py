@@ -20,6 +20,7 @@ class QuadMeasurement:
     depth_available: bool = False
     quality_warning: str = ""
     pattern_agreement: Optional[float] = None
+    shape_warning: str = ""
 
 
 def order_quad(points: np.ndarray) -> np.ndarray:
@@ -172,7 +173,7 @@ def is_rectangular_quad(quad: np.ndarray) -> bool:
         parallel_cosine = abs(float(np.dot(normalized_edges[i], normalized_edges[opposite])))
         parallel_error = np.rad2deg(np.arccos(np.clip(parallel_cosine, 0.0, 1.0)))
         side_ratio = max(lengths[i], lengths[opposite]) / min(lengths[i], lengths[opposite])
-        if parallel_error > 8.0 or side_ratio > 1.15:
+        if parallel_error > 8.0 or side_ratio > 1.016:
             return False
 
     return True
@@ -242,10 +243,6 @@ def _objects_from_mask(
         if area < image_area * min_area_ratio:
             continue
 
-        x, y, width, height = cv2.boundingRect(contour)
-        if x <= 2 or y <= 2 or x + width >= image_width - 2 or y + height >= image_height - 2:
-            continue
-
         hull = cv2.convexHull(contour)
         hull_area = cv2.contourArea(hull)
         if hull_area <= 0:
@@ -263,20 +260,16 @@ def _objects_from_mask(
             continue
 
         perimeter = cv2.arcLength(hull, True)
+        quad = fit_smoothed_quad(contour)
+        shape_warning = ""
         approximation = cv2.approxPolyDP(hull, perimeter * 0.02, True)
         if len(approximation) != 4:
-            continue
-        if not is_rectangular_quad(order_quad(approximation)):
-            continue
+            shape_warning = "Kontur ist nicht rechteckig"
 
-        quad = fit_smoothed_quad(contour)
-        if not is_rectangular_quad(quad):
-            continue
-
-        candidates.append((area, contour, quad))
+        candidates.append((area, contour, quad, shape_warning))
 
     measurements = []
-    for _, contour, quad in candidates:
+    for _, contour, quad, shape_warning in candidates:
         width1 = np.linalg.norm(quad[3] - quad[0])
         width2 = np.linalg.norm(quad[2] - quad[1])
         height1 = np.linalg.norm(quad[1] - quad[0])
@@ -293,6 +286,7 @@ def _objects_from_mask(
                 contour=contour,
                 width_px=float(width_px),
                 height_px=float(height_px),
+                shape_warning=shape_warning,
             )
         )
 

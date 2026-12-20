@@ -1,9 +1,11 @@
 from collections import Counter, deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional, Protocol
 
+import cv2
 import numpy as np
-from PySide6.QtCore import Property, QTimer, QObject, Signal, Slot
+from PySide6.QtCore import Property, QTimer, QObject, Signal, Slot, QUrl
 
 import rectangle_measurement as measurement
 import pattern_quality
@@ -34,6 +36,15 @@ def part_classification(quality_warning: str) -> str:
     return "Schlechtteil" if quality_warning else "Gutteil"
 
 
+def example_size_warning(width_px: float, height_px: float) -> str:
+    deviations = []
+    if width_px > 1929.0:
+        deviations.append(f"Breite {width_px:.0f} px")
+    if height_px > 1645.0:
+        deviations.append(f"Hoehe {height_px:.0f} px")
+    return "; ".join(deviations)
+
+
 @dataclass
 class FrameResult:
     frame: np.ndarray
@@ -43,6 +54,7 @@ class FrameResult:
     pattern_outlines: list[np.ndarray] = field(default_factory=list)
     depth_frame: Optional[object] = None
     intrinsics: Optional[object] = None
+    is_example: bool = False
 
 
 class MeasurementBackend:
@@ -152,7 +164,17 @@ class MeasurementBackend:
                 frame,
                 result.mask,
             )
-            result.quality_warning = inspection.warning
+            warnings = [result.shape_warning, inspection.warning]
+            if frame_result.is_example:
+                size_warning = example_size_warning(
+                    result.width_px,
+                    result.height_px,
+                )
+                if size_warning:
+                    warnings.append(size_warning)
+            result.quality_warning = "; ".join(
+                warning for warning in warnings if warning
+            )
             result.pattern_agreement = inspection.agreement
             if inspection.reference_outline is not None:
                 pattern_outlines.append(inspection.reference_outline)
@@ -279,6 +301,18 @@ class MeasurementController(QObject):
         self._quality_warning_filter = QualityWarningFilter()
         self._median_frame_count = 5
         self._overlay_measurements: list[measurement.QuadMeasurement] = []
+        try:
+            inspector = pattern_quality.PatternQualityInspector.from_pdf()
+            self._backend.pattern_inspector = inspector
+            self._provider.set_reference(inspector.reference)
+        except Exception as error:
+            if self._backend.pattern_inspector is not None:
+                self._provider.set_reference(
+                    self._backend.pattern_inspector.reference
+                )
+            self.set_status(str(error))
+        example_folder = Path(__file__).resolve().parent / "Tücher"
+        self._example_paths = sorted(example_folder.glob("*.bmp"))
 
     @Property(str, notify=statusChanged)
     def status(self) -> str:
@@ -287,6 +321,10 @@ class MeasurementController(QObject):
     @Property("QVariantList", notify=measurementsChanged)
     def measurements(self) -> list:
         return self._measurements
+
+    @Property("QVariantList", constant=True)
+    def exampleImages(self) -> list:
+        return [path.stem for path in self._example_paths]
 
     @Property(str, constant=True)
     def idealDimensions(self) -> str:
@@ -333,6 +371,10 @@ class MeasurementController(QObject):
         try:
             self._backend.open()
         except Exception as error:
+            if self._backend.pattern_inspector is not None:
+                self._provider.set_reference(
+                    self._backend.pattern_inspector.reference
+                )
             self.set_status(str(error))
             self.set_measurements([])
             return False
@@ -387,38 +429,7 @@ class MeasurementController(QObject):
             self.set_status(frame_result.error)
             return
 
-    @Slot()
-    def detect(self) -> None:
-        captured_frames = []
-        last_result = None
-        self._overlay_measurements = []
-        try:
-            self.set_status(
-                f"Erkennung aus {self._median_frame_count} Frames wird gestartet"
-            )
-            for _ in range(self._median_frame_count):
-                frame_result = self._backend.read_camera_frame()
-                if frame_result.error:
-                    self.set_status(frame_result.error)
-                    self.set_measurements([])
-                    return
-                captured_frames.append(frame_result.frame)
-                last_result = frame_result
-
-            median_result = FrameResult(
-                frame=median_frames(captured_frames),
-                mask=np.zeros(captured_frames[0].shape[:2], dtype=np.uint8),
-                depth_frame=last_result.depth_frame,
-                intrinsics=last_result.intrinsics,
-            )
-            frame_result = self._backend.process_frame(median_result)
-        except Exception as error:
-            self._timer.stop()
-            self._backend.close()
-            self.set_status(str(error))
-            self.set_measurements([])
-            return
-
+    def _show_detection_result(self, frame_result: FrameResult) -> None:
         self._provider.set_live(frame_result.frame)
         self._provider.set_mask(frame_result.mask)
         self._provider.set_pattern_outlines(frame_result.pattern_outlines)
@@ -496,3 +507,77 @@ class MeasurementController(QObject):
                 )
         else:
             self.set_status("Keine Rechtecke erkannt")
+
+    @Slot(str)
+    def detect_file(self, file_url: str) -> None:
+        path = Path(QUrl.fromUserInput(file_url).toLocalFile())
+        if not path.is_file():
+            self.set_status(f"Bilddatei nicht gefunden: {path}")
+            self.set_measurements([])
+            return
+
+        self._timer.stop()
+        self._overlay_measurements = []
+        try:
+            frame = cv2.imdecode(
+                np.fromfile(str(path), dtype=np.uint8),
+                cv2.IMREAD_COLOR,
+            )
+            if frame is None:
+                raise ValueError(f"Bilddatei konnte nicht geladen werden: {path}")
+            self.set_status("Bildmodus: Ein Frame wird untersucht")
+            frame_result = self._backend.process_frame(
+                FrameResult(
+                    frame=frame,
+                    mask=np.zeros(frame.shape[:2], dtype=np.uint8),
+                    is_example=True,
+                )
+            )
+        except Exception as error:
+            self.set_status(str(error))
+            self.set_measurements([])
+            return
+
+        self._show_detection_result(frame_result)
+
+    @Slot(int)
+    def detect_example(self, index: int) -> None:
+        if 0 <= index < len(self._example_paths):
+            self.detect_file(str(self._example_paths[index]))
+        else:
+            self.set_status("Kein Beispielbild ausgewaehlt")
+            self.set_measurements([])
+
+    @Slot()
+    def detect(self) -> None:
+        captured_frames = []
+        last_result = None
+        self._overlay_measurements = []
+        try:
+            self.set_status(
+                f"Erkennung aus {self._median_frame_count} Frames wird gestartet"
+            )
+            for _ in range(self._median_frame_count):
+                frame_result = self._backend.read_camera_frame()
+                if frame_result.error:
+                    self.set_status(frame_result.error)
+                    self.set_measurements([])
+                    return
+                captured_frames.append(frame_result.frame)
+                last_result = frame_result
+
+            median_result = FrameResult(
+                frame=median_frames(captured_frames),
+                mask=np.zeros(captured_frames[0].shape[:2], dtype=np.uint8),
+                depth_frame=last_result.depth_frame,
+                intrinsics=last_result.intrinsics,
+            )
+            frame_result = self._backend.process_frame(median_result)
+        except Exception as error:
+            self._timer.stop()
+            self._backend.close()
+            self.set_status(str(error))
+            self.set_measurements([])
+            return
+
+        self._show_detection_result(frame_result)
