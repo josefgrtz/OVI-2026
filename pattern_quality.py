@@ -50,48 +50,49 @@ def detect_pattern_region(
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     saturated = hsv[:, :, 1] >= MISSING_PRINT_EXPECTED_SATURATION_MIN
     cloth = cloth_mask > 0
-    cloth_pixels_per_row = np.count_nonzero(cloth, axis=1)
-    cloth_pixels_per_column = np.count_nonzero(cloth, axis=0)
-    saturated_cloth = saturated & cloth
-    row_ratios = np.divide(
-        np.count_nonzero(saturated_cloth, axis=1),
-        cloth_pixels_per_row,
-        out=np.zeros(frame.shape[0], dtype=np.float32),
-        where=cloth_pixels_per_row > 0,
-    )
-    column_ratios = np.divide(
-        np.count_nonzero(saturated_cloth, axis=0),
-        cloth_pixels_per_column,
-        out=np.zeros(frame.shape[1], dtype=np.float32),
-        where=cloth_pixels_per_column > 0,
-    )
-    pattern_rows = np.flatnonzero(row_ratios >= PATTERN_ROW_SATURATION_THRESHOLD)
-    pattern_columns = np.flatnonzero(
-        column_ratios >= PATTERN_ROW_SATURATION_THRESHOLD
+    row_ratios = np.zeros(frame.shape[0], dtype=np.float32)
+    for row in range(frame.shape[0]):
+        cloth_pixels = int(np.count_nonzero(cloth[row]))
+        if cloth_pixels:
+            row_ratios[row] = (
+                float(np.count_nonzero(saturated[row] & cloth[row]))
+                / cloth_pixels
+            )
+
+    pattern_rows = np.flatnonzero(
+        row_ratios >= PATTERN_ROW_SATURATION_THRESHOLD
     )
     pattern_region = np.zeros_like(cloth_mask, dtype=np.uint8)
-    if len(pattern_rows) == 0 or len(pattern_columns) == 0:
+    if len(pattern_rows) == 0:
         return pattern_region, 0.0, "none"
 
-    first = int(pattern_rows[0])
-    last = int(pattern_rows[-1])
+    runs = np.split(
+        pattern_rows,
+        np.where(np.diff(pattern_rows) > 1)[0] + 1,
+    )
+    pattern_run = max(runs, key=len)
+    minimum_run_length = max(3, round(frame.shape[0] * 0.10))
+    if len(pattern_run) < minimum_run_length:
+        return pattern_region, 0.0, "none"
+
+    first = int(pattern_run[0])
+    last = int(pattern_run[-1])
     height = frame.shape[0]
     if first <= max(2, round(height * 0.02)):
         pattern_start = 0
+        pattern_end = last + 1
         edge = "top"
     elif last >= height - max(3, round(height * 0.02)):
         pattern_start = first
+        pattern_end = height
         edge = "bottom"
     else:
         pattern_start = first
+        pattern_end = last + 1
         edge = "middle"
 
-    pattern_region[
-        pattern_start:last + 1,
-        int(pattern_columns[0]):int(pattern_columns[-1]) + 1,
-    ] = cloth_mask[
-        pattern_start:last + 1,
-        int(pattern_columns[0]):int(pattern_columns[-1]) + 1,
+    pattern_region[pattern_start:pattern_end] = cloth_mask[
+        pattern_start:pattern_end
     ]
     coverage = (
         float(cv2.countNonZero(pattern_region))
@@ -123,44 +124,6 @@ def pattern_region_outline(
             [[width - 1, y1]],
             [[0, y1]],
         ],
-        dtype=np.float32,
-    )
-
-
-def _pattern_region_outline_in_reference(
-    pattern_region: np.ndarray,
-    frame_to_reference: np.ndarray,
-    reference_shape: tuple[int, ...],
-    matching_reference_shape: tuple[int, ...],
-) -> Optional[np.ndarray]:
-    match_height, match_width = matching_reference_shape[:2]
-    reference_height, reference_width = reference_shape[:2]
-    matching_region = cv2.resize(
-        pattern_region,
-        (match_width, match_height),
-        interpolation=cv2.INTER_NEAREST,
-    )
-    mapped_region = cv2.warpPerspective(
-        matching_region,
-        frame_to_reference,
-        (match_width, match_height),
-        flags=cv2.INTER_NEAREST,
-    )
-    points = cv2.findNonZero(mapped_region)
-    if points is None:
-        return None
-
-    x, y, width, height = cv2.boundingRect(points)
-    scale_x = reference_width / match_width
-    scale_y = reference_height / match_height
-    x0 = int(np.clip(round(x * scale_x), 0, reference_width - 1))
-    y0 = int(np.clip(round(y * scale_y), 0, reference_height - 1))
-    x1 = int(np.clip(round((x + width - 1) * scale_x), 0, reference_width - 1))
-    y1 = int(np.clip(round((y + height - 1) * scale_y), 0, reference_height - 1))
-    if x1 <= x0 or y1 <= y0:
-        return None
-    return np.array(
-        [[[x0, y0]], [[x1, y0]], [[x1, y1]], [[x0, y1]]],
         dtype=np.float32,
     )
 
@@ -480,27 +443,6 @@ class PatternQualityInspector:
     def inspect(self, frame: np.ndarray, cloth_mask: np.ndarray) -> str:
         return self.inspect_with_location(frame, cloth_mask).warning
 
-    def _best_candidate_result(
-        self,
-        frame: np.ndarray,
-        cloth_mask: np.ndarray,
-    ) -> Optional[tuple[str, float]]:
-        candidate_inspections = [
-            candidate.inspect_with_location(frame, cloth_mask)
-            for candidate in self._matching_inspectors
-        ]
-        matched = [
-            inspection
-            for inspection in candidate_inspections
-            if inspection.agreement is not None
-        ]
-        if not matched:
-            return None
-
-        best = max(matched, key=lambda inspection: inspection.agreement)
-        assert best.agreement is not None
-        return best.warning, best.agreement
-
     def inspect_with_location(
         self,
         frame: np.ndarray,
@@ -514,13 +456,44 @@ class PatternQualityInspector:
         if cv2.countNonZero(mask) < 1000:
             return PatternInspection("Tuchkontur nicht sicher erkannt")
 
-        pattern_region, coverage, _ = detect_pattern_region(frame, mask)
-        if coverage <= 0.0:
+        _, coverage, edge = detect_pattern_region(frame, mask)
+        outline = pattern_region_outline(
+            self.reference.shape,
+            coverage,
+            edge,
+        )
+        if coverage <= 0.05:
             return PatternInspection(
                 "Muster fehlt vollstaendig",
                 agreement=0.0,
                 pattern_coverage=coverage,
             )
+        if coverage < 0.98:
+            return PatternInspection(
+                "Muster fehlt teilweise",
+                reference_outline=outline,
+                agreement=100.0 * coverage,
+                pattern_coverage=coverage,
+            )
+
+        if self._matching_inspectors:
+            candidate_inspections = [
+                candidate.inspect_with_location(frame, mask)
+                for candidate in self._matching_inspectors
+            ]
+            matched = [
+                inspection
+                for inspection in candidate_inspections
+                if inspection.agreement is not None
+            ]
+            if matched:
+                best = max(matched, key=lambda inspection: inspection.agreement)
+                return PatternInspection(
+                    warning=best.warning,
+                    reference_outline=outline,
+                    agreement=best.agreement,
+                    pattern_coverage=coverage,
+                )
 
         match_width = self._matching_reference.shape[1]
         match_height = self._matching_reference.shape[0]
@@ -530,7 +503,7 @@ class PatternQualityInspector:
             interpolation=cv2.INTER_AREA,
         )
         match_mask = cv2.resize(
-            pattern_region,
+            mask,
             (match_width, match_height),
             interpolation=cv2.INTER_NEAREST,
         )
@@ -552,7 +525,7 @@ class PatternQualityInspector:
             self._matching_reference_descriptors,
             k=2,
         )
-        pattern_area = cv2.countNonZero(match_mask)
+        cloth_area = cv2.countNonZero(match_mask)
         height, width = match_frame.shape[:2]
         for ratio_threshold, min_inliers in ((0.75, 8), (0.90, 7)):
             matches = [
@@ -586,7 +559,7 @@ class PatternQualityInspector:
                 continue
 
             inlier_hull = cv2.convexHull(frame_xy[inliers])
-            if cv2.contourArea(inlier_hull) < pattern_area * 0.05:
+            if cv2.contourArea(inlier_hull) < cloth_area * 0.05:
                 continue
 
             try:
@@ -610,7 +583,7 @@ class PatternQualityInspector:
                 flags=cv2.INTER_NEAREST,
             )
             valid_mask = cv2.bitwise_and(match_mask, reference_coverage)
-            if cv2.countNonZero(valid_mask) < pattern_area * 0.90:
+            if cv2.countNonZero(valid_mask) < cloth_area * 0.90:
                 continue
 
             normalized_reference = self._normalize_lighting(
@@ -654,47 +627,16 @@ class PatternQualityInspector:
                 valid_mask,
                 normalized_reference,
             )
-            if self._matching_inspectors:
-                candidate_result = self._best_candidate_result(frame, mask)
-                if candidate_result is not None:
-                    warning, agreement = candidate_result
-            if coverage < 0.98 and "Muster fehlt teilweise" not in warning:
-                warning = "; ".join(
-                    part
-                    for part in (warning, "Muster fehlt teilweise")
-                    if part
-                )
-            mapped_outline = _pattern_region_outline_in_reference(
-                pattern_region,
-                homography,
-                self.reference.shape,
-                self._matching_reference.shape,
-            )
             return PatternInspection(
                 warning=warning,
-                reference_outline=mapped_outline,
+                reference_outline=outline,
                 agreement=agreement,
                 pattern_coverage=coverage,
             )
 
-        if self._matching_inspectors:
-            candidate_result = self._best_candidate_result(frame, mask)
-            if candidate_result is not None:
-                warning, agreement = candidate_result
-                if coverage < 0.98 and "Muster fehlt teilweise" not in warning:
-                    warning = "; ".join(
-                        part
-                        for part in (warning, "Muster fehlt teilweise")
-                        if part
-                    )
-                return PatternInspection(
-                    warning=warning,
-                    agreement=agreement,
-                    pattern_coverage=coverage,
-                )
-
         return PatternInspection(
             "Musterabgleich instabil - keine sichere Referenzzuordnung",
+            reference_outline=outline,
             pattern_coverage=coverage,
         )
 
