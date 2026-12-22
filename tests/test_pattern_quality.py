@@ -10,6 +10,7 @@ from pattern_quality import (
     _find_homography,
     compare_aligned_pattern,
     detect_pattern_region,
+    locate_pattern_in_reference,
     map_mask_outline_to_reference,
     pattern_agreement_score,
     PatternQualityInspector,
@@ -320,6 +321,41 @@ class PatternRegionTests(unittest.TestCase):
         self.assertEqual(good.agreement, 100.0)
         self.assertIn("Musterabweichung", bad_result.warning)
         self.assertLess(bad_result.agreement, PATTERN_AGREEMENT_THRESHOLD)
+
+    def test_locate_pattern_in_reference_frames_only_printed_subregion(self) -> None:
+        rng = np.random.default_rng(123)
+        reference = rng.integers(0, 256, size=(200, 900, 3), dtype=np.uint8)
+        reference = cv2.GaussianBlur(reference, (5, 5), 0)
+
+        # Extract a sub-region representing a full cloth (scaled up 2x in camera)
+        sub_x, sub_y, sub_w, sub_h = 340, 40, 140, 120
+        sub_patch = reference[sub_y:sub_y + sub_h, sub_x:sub_x + sub_w]
+        cloth_img = cv2.resize(sub_patch, (sub_w * 2, sub_h * 2), interpolation=cv2.INTER_LINEAR)
+        cloth_img = cv2.rotate(cloth_img, cv2.ROTATE_180)
+
+        # Place on a dark background with only the bottom half printed (simulating missing print)
+        frame = np.full((340, 380, 3), 20, dtype=np.uint8)
+        frame[50:50 + cloth_img.shape[0], 50:50 + cloth_img.shape[1]] = cloth_img
+        cloth_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+        cloth_mask[50:50 + cloth_img.shape[0], 50:50 + cloth_img.shape[1]] = 255
+
+        # Top half of cloth_img (which is bottom half of sub_patch due to 180° rotation)
+        pattern_region = np.zeros_like(cloth_mask)
+        half_h = cloth_img.shape[0] // 2
+        pattern_region[50:50 + half_h, 50:50 + cloth_img.shape[1]] = 255
+
+        outline = locate_pattern_in_reference(frame, cloth_mask, pattern_region, reference)
+
+        self.assertIsNotNone(outline)
+        pts = outline.reshape(-1, 2)
+        x0, y0 = pts.min(axis=0)
+        x1, y1 = pts.max(axis=0)
+        # Must NOT span the full reference width (900)
+        self.assertLess(x1 - x0, sub_w + 30)
+        self.assertAlmostEqual(x0, sub_x, delta=15)
+        self.assertAlmostEqual(x1, sub_x + sub_w - 1, delta=15)
+        self.assertAlmostEqual(y0, sub_y + sub_h // 2, delta=15)
+        self.assertAlmostEqual(y1, sub_y + sub_h - 1, delta=15)
 
 
 if __name__ == "__main__":

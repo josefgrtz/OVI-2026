@@ -128,6 +128,172 @@ def pattern_region_outline(
     )
 
 
+def _rectify_pattern_crop(
+    frame: np.ndarray,
+    cloth_mask: np.ndarray,
+    pattern_region: np.ndarray,
+) -> Optional[tuple[np.ndarray, float]]:
+    contours, _ = cv2.findContours(
+        np.uint8(pattern_region > 0),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    (center_x, center_y), (width, height), angle = cv2.minAreaRect(contour)
+    if width < height:
+        width, height = height, width
+        angle += 90.0
+    if width < 2 or height < 2:
+        return None
+
+    rotation = cv2.getRotationMatrix2D((center_x, center_y), angle, 1.0)
+    rotation[0, 2] += width / 2.0 - center_x
+    rotation[1, 2] += height / 2.0 - center_y
+    warped_w = max(1, int(round(width)))
+    warped_h = max(1, int(round(height)))
+    warped_frame = cv2.warpAffine(
+        frame,
+        rotation,
+        (warped_w, warped_h),
+        flags=cv2.INTER_LINEAR,
+    )
+    warped_mask = cv2.warpAffine(
+        np.uint8(pattern_region > 0),
+        rotation,
+        (warped_w, warped_h),
+        flags=cv2.INTER_NEAREST,
+    )
+    ys, xs = np.where(warped_mask > 0)
+    if len(xs) == 0:
+        return None
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    crop = warped_frame[y0:y1, x0:x1]
+    if crop.shape[0] < 2 or crop.shape[1] < 2:
+        return None
+
+    cloth_contours, _ = cv2.findContours(
+        np.uint8(cloth_mask > 0),
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    if cloth_contours:
+        _, (cw, ch), _ = cv2.minAreaRect(max(cloth_contours, key=cv2.contourArea))
+        cloth_height = max(1.0, float(min(cw, ch)))
+    else:
+        cloth_height = float(crop.shape[0])
+    return crop, cloth_height
+
+
+def locate_pattern_in_reference(
+    frame: np.ndarray,
+    cloth_mask: np.ndarray,
+    pattern_region: np.ndarray,
+    reference: np.ndarray,
+    coarse_reference: Optional[np.ndarray] = None,
+    min_score: float = 0.45,
+) -> Optional[np.ndarray]:
+    """Locate the printed sub-region of the cloth on the reference pattern."""
+    cropped = _rectify_pattern_crop(frame, cloth_mask, pattern_region)
+    if cropped is None:
+        return None
+    crop, cloth_height = cropped
+
+    ref_h, ref_w = reference.shape[:2]
+    if coarse_reference is None:
+        coarse_w = max(1, ref_w // 2)
+        coarse_h = max(1, ref_h // 2)
+        coarse_reference = cv2.resize(
+            reference,
+            (coarse_w, coarse_h),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        coarse_h, coarse_w = coarse_reference.shape[:2]
+
+    scale_to_full_x = ref_w / float(coarse_w)
+    scale_to_full_y = ref_h / float(coarse_h)
+
+    # Search scales based on expected cloth height relative to reference height.
+    min_scale = (0.35 * coarse_h) / max(1.0, cloth_height)
+    max_scale = (0.95 * coarse_h) / max(1.0, cloth_height)
+    scales = np.linspace(min_scale, max_scale, 9)
+
+    best_score = -2.0
+    best_match = None
+    for rot_code in (None, cv2.ROTATE_180):
+        base = crop if rot_code is None else cv2.rotate(crop, rot_code)
+        base_h, base_w = base.shape[:2]
+        for scale in scales:
+            tw = int(round(base_w * scale))
+            th = int(round(base_h * scale))
+            if tw < 8 or th < 8 or tw >= coarse_w or th >= coarse_h:
+                continue
+            template = cv2.resize(base, (tw, th), interpolation=cv2.INTER_AREA)
+            scores = cv2.matchTemplate(
+                coarse_reference,
+                template,
+                cv2.TM_CCOEFF_NORMED,
+            )
+            scores = np.nan_to_num(scores, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            _, val, _, loc = cv2.minMaxLoc(scores)
+            if val > best_score:
+                best_score = val
+                best_match = (
+                    int(round(loc[0] * scale_to_full_x)),
+                    int(round(loc[1] * scale_to_full_y)),
+                    int(round(tw * scale_to_full_x)),
+                    int(round(th * scale_to_full_y)),
+                    base,
+                    float(scale * scale_to_full_y),
+                )
+
+    if best_match is None or best_score < min_score:
+        return None
+
+    x, y, tw, th, base, full_scale = best_match
+    pad = 16
+    x0 = max(0, x - pad)
+    y0 = max(0, y - pad)
+    x1 = min(ref_w, x + tw + pad)
+    y1 = min(ref_h, y + th + pad)
+    roi = reference[y0:y1, x0:x1]
+
+    fine_score = -2.0
+    fine_rect = (x, y, tw, th)
+    base_h, base_w = base.shape[:2]
+    for factor in (0.94, 0.97, 1.0, 1.03, 1.06):
+        fs = full_scale * factor
+        ftw = int(round(base_w * fs))
+        fth = int(round(base_h * fs))
+        if ftw < 8 or fth < 8 or ftw >= roi.shape[1] or fth >= roi.shape[0]:
+            continue
+        template = cv2.resize(base, (ftw, fth), interpolation=cv2.INTER_AREA)
+        scores = cv2.matchTemplate(roi, template, cv2.TM_CCOEFF_NORMED)
+        scores = np.nan_to_num(scores, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, fval, _, floc = cv2.minMaxLoc(scores)
+        if fval > fine_score:
+            fine_score = fval
+            fine_rect = (x0 + floc[0], y0 + floc[1], ftw, fth)
+
+    fx, fy, ftw, fth = fine_rect
+    rx0 = max(0, min(ref_w - 1, fx))
+    ry0 = max(0, min(ref_h - 1, fy))
+    rx1 = max(rx0 + 1, min(ref_w - 1, fx + ftw - 1))
+    ry1 = max(ry0 + 1, min(ref_h - 1, fy + fth - 1))
+    return np.array(
+        [
+            [[rx0, ry0]],
+            [[rx1, ry0]],
+            [[rx1, ry1]],
+            [[rx0, ry1]],
+        ],
+        dtype=np.float32,
+    )
+
+
 def compare_aligned_pattern(
     frame: np.ndarray,
     cloth_mask: np.ndarray,
@@ -363,6 +529,13 @@ class PatternQualityInspector:
             raise ValueError("Die Mustervorlage ist leer.")
 
         self.reference = reference.copy()
+        coarse_w = max(1, self.reference.shape[1] // 2)
+        coarse_h = max(1, self.reference.shape[0] // 2)
+        self._coarse_reference = cv2.resize(
+            self.reference,
+            (coarse_w, coarse_h),
+            interpolation=cv2.INTER_AREA,
+        )
         self._matching_inspectors = matching_inspectors or []
         self._sift = cv2.SIFT_create(nfeatures=2500)
         reference_gray = cv2.cvtColor(self.reference, cv2.COLOR_BGR2GRAY)
@@ -456,7 +629,7 @@ class PatternQualityInspector:
         if cv2.countNonZero(mask) < 1000:
             return PatternInspection("Tuchkontur nicht sicher erkannt")
 
-        _, coverage, edge = detect_pattern_region(frame, mask)
+        pattern_region, coverage, edge = detect_pattern_region(frame, mask)
         outline = pattern_region_outline(
             self.reference.shape,
             coverage,
@@ -468,6 +641,16 @@ class PatternQualityInspector:
                 agreement=0.0,
                 pattern_coverage=coverage,
             )
+        if self._matching_inspectors:
+            located_outline = locate_pattern_in_reference(
+                frame,
+                mask,
+                pattern_region,
+                self.reference,
+                coarse_reference=self._coarse_reference,
+            )
+            if located_outline is not None:
+                outline = located_outline
         if coverage < 0.98:
             return PatternInspection(
                 "Muster fehlt teilweise",
