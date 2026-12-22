@@ -1,6 +1,6 @@
 import argparse
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import cv2
@@ -21,6 +21,7 @@ class QuadMeasurement:
     quality_warning: str = ""
     pattern_agreement: Optional[float] = None
     shape_warning: str = ""
+    defect_polygons: list[np.ndarray] = field(default_factory=list)
 
 
 def order_quad(points: np.ndarray) -> np.ndarray:
@@ -352,11 +353,24 @@ def draw_measurements(
     measurements: list[QuadMeasurement],
 ) -> np.ndarray:
     output = frame.copy()
+    defect_thickness = max(2, round(max(output.shape[:2]) / 600))
 
     for index, result in enumerate(measurements, start=1):
         quad = result.quad.astype(np.int32)
         color = (0, 0, 255) if result.quality_warning else (0, 255, 0)
         cv2.polylines(output, [quad], True, color, 2)
+        for polygon in result.defect_polygons:
+            if polygon is None or len(polygon) < 3:
+                continue
+            points = np.rint(polygon).astype(np.int32)
+            cv2.polylines(
+                output,
+                [points],
+                True,
+                (0, 0, 255),
+                defect_thickness,
+                cv2.LINE_AA,
+            )
         center = np.mean(quad, axis=0).astype(int)
         cv2.circle(output, tuple(center), 15, (0, 180, 0), -1)
         cv2.putText(

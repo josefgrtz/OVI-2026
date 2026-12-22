@@ -6,16 +6,23 @@ import numpy as np
 
 from pattern_quality import (
     PATTERN_AGREEMENT_THRESHOLD,
+    _analyze_aligned_pattern,
     _best_template_offset,
     _find_homography,
     compare_aligned_pattern,
     detect_pattern_region,
+    extract_defect_polygons,
     locate_pattern_in_reference,
     map_mask_outline_to_reference,
     pattern_agreement_score,
     PatternQualityInspector,
 )
-from rectangle_measurement import find_fabric_objects, segment_fabric
+from rectangle_measurement import (
+    QuadMeasurement,
+    draw_measurements,
+    find_fabric_objects,
+    segment_fabric,
+)
 
 
 class FabricSegmentationTests(unittest.TestCase):
@@ -356,6 +363,41 @@ class PatternRegionTests(unittest.TestCase):
         self.assertAlmostEqual(x1, sub_x + sub_w - 1, delta=15)
         self.assertAlmostEqual(y0, sub_y + sub_h // 2, delta=15)
         self.assertAlmostEqual(y1, sub_y + sub_h - 1, delta=15)
+
+    def test_defect_polygons_mark_missing_print_area(self) -> None:
+        expected = np.full((180, 240, 3), (30, 60, 170), dtype=np.uint8)
+        frame = expected.copy()
+        frame[40:120, 60:160] = (255, 255, 255)
+        mask = np.full((180, 240), 255, dtype=np.uint8)
+
+        warning, _, defect_mask = _analyze_aligned_pattern(frame, mask, expected)
+        polygons = extract_defect_polygons(defect_mask, cloth_area=int(mask.size))
+
+        self.assertIn("Muster fehlt teilweise", warning)
+        self.assertEqual(len(polygons), 1)
+        pts = polygons[0].reshape(-1, 2)
+        self.assertAlmostEqual(float(pts[:, 0].min()), 60.0, delta=5.0)
+        self.assertAlmostEqual(float(pts[:, 0].max()), 159.0, delta=5.0)
+        self.assertAlmostEqual(float(pts[:, 1].min()), 40.0, delta=5.0)
+        self.assertAlmostEqual(float(pts[:, 1].max()), 119.0, delta=5.0)
+
+    def test_draw_measurements_draws_red_defect_polygon(self) -> None:
+        frame = np.zeros((200, 200, 3), dtype=np.uint8)
+        quad = np.array([[20, 20], [180, 20], [180, 180], [20, 180]], dtype=np.float32)
+        polygon = np.array([[[60, 60]], [[140, 60]], [[140, 140]], [[60, 140]]], dtype=np.float32)
+        measurement = QuadMeasurement(
+            quad=quad,
+            mask=np.full((200, 200), 255, dtype=np.uint8),
+            contour=quad.reshape(-1, 1, 2).astype(np.int32),
+            width_px=160.0,
+            height_px=160.0,
+            defect_polygons=[polygon],
+        )
+
+        rendered = draw_measurements(frame, [measurement])
+
+        # Edge of the defect polygon should be drawn in pure red (BGR: 0, 0, 255)
+        self.assertEqual(tuple(int(v) for v in rendered[60, 100]), (0, 0, 255))
 
 
 if __name__ == "__main__":

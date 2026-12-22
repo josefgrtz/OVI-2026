@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -15,7 +15,7 @@ MISSING_PRINT_EXPECTED_SATURATION_MIN = 65
 MISSING_PRINT_ACTUAL_SATURATION_MAX = 30
 MISSING_PRINT_LUMINANCE_DELTA_MIN = 25
 MISSING_PRINT_AREA_RATIO = 0.02
-PATTERN_AGREEMENT_THRESHOLD = 90.0
+PATTERN_AGREEMENT_THRESHOLD = 93.0
 PATTERN_COLOR_TOLERANCE = 12.0
 PATTERN_ROW_SATURATION_THRESHOLD = 0.15
 
@@ -38,6 +38,50 @@ class PatternInspection:
     reference_outline: Optional[np.ndarray] = None
     agreement: Optional[float] = None
     pattern_coverage: Optional[float] = None
+    defect_polygons: list[np.ndarray] = field(default_factory=list)
+
+
+def extract_defect_polygons(
+    defect_mask: np.ndarray,
+    cloth_area: Optional[int] = None,
+    min_area_ratio: float = 0.005,
+) -> list[np.ndarray]:
+    mask = np.uint8(defect_mask > 0) * 255
+    if cv2.countNonZero(mask) == 0:
+        return []
+
+    reference_area = cloth_area if cloth_area is not None else mask.size
+    min_area = max(20, int(reference_area * min_area_ratio))
+
+    span = max(mask.shape[:2])
+    open_size = max(3, min(9, int(round(span * 0.004)) | 1))
+    close_size = max(5, min(25, int(round(span * 0.012)) | 1))
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_OPEN,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (open_size, open_size)),
+    )
+    mask = cv2.morphologyEx(
+        mask,
+        cv2.MORPH_CLOSE,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_size, close_size)),
+    )
+
+    contours, _ = cv2.findContours(
+        mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE,
+    )
+    polygons: list[np.ndarray] = []
+    for contour in contours:
+        if cv2.contourArea(contour) < min_area:
+            continue
+        perimeter = cv2.arcLength(contour, True)
+        epsilon = max(1.5, perimeter * 0.01)
+        polygon = cv2.approxPolyDP(contour, epsilon, True).astype(np.float32)
+        if len(polygon) >= 3:
+            polygons.append(polygon)
+    return polygons
 
 
 def detect_pattern_region(
@@ -338,20 +382,30 @@ def _analyze_aligned_pattern(
     frame: np.ndarray,
     cloth_mask: np.ndarray,
     expected: np.ndarray,
-) -> tuple[str, Optional[float]]:
+) -> tuple[str, Optional[float], np.ndarray]:
     if frame.shape != expected.shape or cloth_mask.shape != frame.shape[:2]:
         raise ValueError("Bild, Referenz und Tuchmaske muessen dieselben Abmessungen haben.")
 
     cloth = cloth_mask > 0
     cloth_area = int(np.count_nonzero(cloth))
+    empty_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
     if cloth_area == 0:
-        return "Tuchkontur nicht sicher erkannt", None
+        return "Tuchkontur nicht sicher erkannt", None, empty_mask
 
     actual_hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     expected_hsv = cv2.cvtColor(expected, cv2.COLOR_BGR2HSV)
     actual_lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
     expected_lab = cv2.cvtColor(expected, cv2.COLOR_BGR2LAB)
-    agreement = _agreement_from_lab(actual_lab, expected_lab, cloth)
+    color_distance = np.linalg.norm(
+        actual_lab.astype(np.float32) - expected_lab.astype(np.float32),
+        axis=2,
+    )
+    pixel_error = np.clip(
+        (color_distance - PATTERN_COLOR_TOLERANCE) / (100.0 - PATTERN_COLOR_TOLERANCE),
+        0.0,
+        1.0,
+    )
+    agreement = 100.0 * (1.0 - float(np.mean(pixel_error[cloth])))
 
     desaturated = (
         cloth
@@ -419,14 +473,18 @@ def _analyze_aligned_pattern(
             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
         )
         desaturated[exclusion > 0] = False
+    defect_mask = np.zeros(frame.shape[:2], dtype=np.uint8)
     if np.count_nonzero(desaturated) / cloth_area >= MISSING_PRINT_AREA_RATIO:
         warnings.append("Muster fehlt teilweise")
+        defect_mask[desaturated] = 255
     if has_streak:
         warnings.append("Heller Strich im Muster erkannt")
+        defect_mask[streak_region > 0] = 255
     if agreement < PATTERN_AGREEMENT_THRESHOLD:
         warnings.append(f"Musterabweichung ({agreement:.1f} %)")
+        defect_mask[cloth & (pixel_error >= 0.20)] = 255
 
-    return "; ".join(warnings), agreement
+    return "; ".join(warnings), agreement, defect_mask
 
 
 def _best_template_offset(
@@ -635,11 +693,16 @@ class PatternQualityInspector:
             coverage,
             edge,
         )
+        mask_area = int(cv2.countNonZero(mask))
         if coverage <= 0.05:
             return PatternInspection(
                 "Muster fehlt vollstaendig",
                 agreement=0.0,
                 pattern_coverage=coverage,
+                defect_polygons=extract_defect_polygons(
+                    mask,
+                    cloth_area=mask_area,
+                ),
             )
         if self._matching_inspectors:
             located_outline = locate_pattern_in_reference(
@@ -652,11 +715,19 @@ class PatternQualityInspector:
             if located_outline is not None:
                 outline = located_outline
         if coverage < 0.98:
+            unprinted_mask = cv2.bitwise_and(
+                mask,
+                cv2.bitwise_not(pattern_region),
+            )
             return PatternInspection(
                 "Muster fehlt teilweise",
                 reference_outline=outline,
                 agreement=100.0 * coverage,
                 pattern_coverage=coverage,
+                defect_polygons=extract_defect_polygons(
+                    unprinted_mask,
+                    cloth_area=mask_area,
+                ),
             )
 
         if self._matching_inspectors:
@@ -676,6 +747,7 @@ class PatternQualityInspector:
                     reference_outline=outline,
                     agreement=best.agreement,
                     pattern_coverage=coverage,
+                    defect_polygons=best.defect_polygons,
                 )
 
         match_width = self._matching_reference.shape[1]
@@ -805,16 +877,31 @@ class PatternQualityInspector:
                     ],
                     dtype=np.float64,
                 )
-            warning, agreement = _analyze_aligned_pattern(
+            warning, agreement, defect_mask = _analyze_aligned_pattern(
                 match_frame,
                 valid_mask,
                 normalized_reference,
             )
+            defect_polygons = extract_defect_polygons(
+                defect_mask,
+                cloth_area=cloth_area,
+            )
+            if defect_polygons:
+                scale_x = frame.shape[1] / float(match_width)
+                scale_y = frame.shape[0] / float(match_height)
+                scaled_polygons = []
+                for polygon in defect_polygons:
+                    scaled = polygon.copy()
+                    scaled[:, 0, 0] *= scale_x
+                    scaled[:, 0, 1] *= scale_y
+                    scaled_polygons.append(scaled)
+                defect_polygons = scaled_polygons
             return PatternInspection(
                 warning=warning,
                 reference_outline=outline,
                 agreement=agreement,
                 pattern_coverage=coverage,
+                defect_polygons=defect_polygons,
             )
 
         return PatternInspection(

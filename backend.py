@@ -14,9 +14,9 @@ import pattern_quality
 IDEAL_WIDTH_MM = 175.0
 IDEAL_HEIGHT_MM = 206.0
 DIMENSION_TOLERANCE_MM = 5.0
-PYLON_MIN_WIDTH_PX = 1820.0
-PYLON_MAX_WIDTH_PX = 1890.0
-PYLON_MIN_HEIGHT_PX = 1540.0
+PYLON_MIN_WIDTH_PX = 1800.0
+PYLON_MAX_WIDTH_PX = 1880.0
+PYLON_MIN_HEIGHT_PX = 1550.0
 PYLON_MAX_HEIGHT_PX = 1590.0
 
 
@@ -202,6 +202,7 @@ class MeasurementBackend:
                 warning for warning in warnings if warning
             )
             result.pattern_agreement = inspection.agreement
+            result.defect_polygons = inspection.defect_polygons
             if inspection.reference_outline is not None:
                 pattern_outlines.append(inspection.reference_outline)
         if self.camera_kind == "realsense" and frame_result.depth_frame is not None:
