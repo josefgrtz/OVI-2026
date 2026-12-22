@@ -191,7 +191,7 @@ class PatternComparisonTests(unittest.TestCase):
         self.assertIs(homography, valid)
         self.assertEqual(find_homography.call_count, 10)
 
-    def test_reference_outline_is_rectangle_after_template_offset(self) -> None:
+    def test_reference_outline_tracks_template_offset(self) -> None:
         reference = np.random.default_rng(7).integers(
             0,
             256,
@@ -221,8 +221,8 @@ class PatternComparisonTests(unittest.TestCase):
             )
 
         points = inspection.reference_outline.reshape(-1, 2)
-        np.testing.assert_array_equal(points.min(axis=0), [0, 0])
-        np.testing.assert_array_equal(points.max(axis=0), [399, 299])
+        np.testing.assert_array_equal(points.min(axis=0), [12, 12])
+        np.testing.assert_array_equal(points.max(axis=0), [371, 271])
 
     def test_inspector_maps_perspective_cloth_outline_to_reference(self) -> None:
         rng = np.random.default_rng(7)
@@ -274,6 +274,39 @@ class PatternComparisonTests(unittest.TestCase):
 
 
 class PatternRegionTests(unittest.TestCase):
+    def test_partial_pattern_region_preserves_its_horizontal_bounds(self) -> None:
+        frame = np.full((300, 400, 3), 255, dtype=np.uint8)
+        frame[100:180, 100:200] = (0, 255, 0)
+        mask = np.full((300, 400), 255, dtype=np.uint8)
+
+        region, coverage, edge = detect_pattern_region(frame, mask)
+
+        self.assertEqual(cv2.boundingRect(cv2.findNonZero(region)), (100, 100, 100, 80))
+        self.assertAlmostEqual(coverage, 100 * 80 / (300 * 400))
+        self.assertEqual(edge, "middle")
+
+    def test_partial_pattern_is_mapped_to_its_rectangle_in_reference(self) -> None:
+        rng = np.random.default_rng(42)
+        reference = rng.integers(0, 256, size=(300, 400, 3), dtype=np.uint8)
+        frame = np.full_like(reference, 255)
+        reference_bounds = (70, 60, 180, 150)
+        frame_bounds = (200, 120, 310, 210)
+        x0, y0, x1, y1 = reference_bounds
+        fx0, fy0, fx1, fy1 = frame_bounds
+        frame[fy0:fy1, fx0:fx1] = reference[y0:y1, x0:x1]
+        mask = np.full(frame.shape[:2], 255, dtype=np.uint8)
+
+        inspection = PatternQualityInspector(reference).inspect_with_location(
+            frame,
+            mask,
+        )
+
+        self.assertIsNotNone(inspection.reference_outline)
+        points = inspection.reference_outline.reshape(-1, 2)
+        np.testing.assert_allclose(points.min(axis=0), [x0, y0], atol=3)
+        np.testing.assert_allclose(points.max(axis=0), [x1 - 1, y1 - 1], atol=3)
+        self.assertGreater(inspection.agreement, 99.0)
+
     def test_partial_pattern_region_starts_at_long_edge(self) -> None:
         frame = np.full((200, 300, 3), 255, dtype=np.uint8)
         frame[:100] = (0, 255, 0)
