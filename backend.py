@@ -14,6 +14,10 @@ import pattern_quality
 IDEAL_WIDTH_MM = 175.0
 IDEAL_HEIGHT_MM = 206.0
 DIMENSION_TOLERANCE_MM = 5.0
+PYLON_MIN_WIDTH_PX = 1820.0
+PYLON_MAX_WIDTH_PX = 1890.0
+PYLON_MIN_HEIGHT_PX = 1540.0
+PYLON_MAX_HEIGHT_PX = 1590.0
 
 
 def dimension_warning(width_mm: Optional[float], height_mm: Optional[float]) -> str:
@@ -29,6 +33,21 @@ def dimension_warning(width_mm: Optional[float], height_mm: Optional[float]) -> 
         if abs(deviation) > DIMENSION_TOLERANCE_MM:
             deviations.append(f"{label} {deviation:+.1f} mm")
 
+    return "; ".join(deviations)
+
+
+def pylon_dimension_warning(width_px: float, height_px: float) -> str:
+    deviations = []
+    if width_px < PYLON_MIN_WIDTH_PX or width_px > PYLON_MAX_WIDTH_PX:
+        deviations.append(
+            f"Breite {width_px:.1f} px "
+            f"(Soll: {PYLON_MIN_WIDTH_PX:.0f}-{PYLON_MAX_WIDTH_PX:.0f} px)"
+        )
+    if height_px < PYLON_MIN_HEIGHT_PX or height_px > PYLON_MAX_HEIGHT_PX:
+        deviations.append(
+            f"Hoehe {height_px:.1f} px "
+            f"(Soll: {PYLON_MIN_HEIGHT_PX:.0f}-{PYLON_MAX_HEIGHT_PX:.0f} px)"
+        )
     return "; ".join(deviations)
 
 
@@ -165,7 +184,14 @@ class MeasurementBackend:
                 result.mask,
             )
             warnings = [result.shape_warning, inspection.warning]
-            if frame_result.is_example:
+            if self.camera_kind == "pylon":
+                size_warning = pylon_dimension_warning(
+                    result.width_px,
+                    result.height_px,
+                )
+                if size_warning:
+                    warnings.append(size_warning)
+            elif frame_result.is_example:
                 size_warning = example_size_warning(
                     result.width_px,
                     result.height_px,
@@ -287,6 +313,7 @@ class MeasurementController(QObject):
     statusChanged = Signal(str)
     frameChanged = Signal()
     measurementsChanged = Signal()
+    idealDimensionsChanged = Signal()
 
     def __init__(self, provider: FrameProvider) -> None:
         super().__init__()
@@ -326,8 +353,13 @@ class MeasurementController(QObject):
     def exampleImages(self) -> list:
         return [path.stem for path in self._example_paths]
 
-    @Property(str, constant=True)
+    @Property(str, notify=idealDimensionsChanged)
     def idealDimensions(self) -> str:
+        if self._backend.camera_kind == "pylon":
+            return (
+                f"Soll: {PYLON_MIN_WIDTH_PX:.0f}-{PYLON_MAX_WIDTH_PX:.0f} x "
+                f"{PYLON_MIN_HEIGHT_PX:.0f}-{PYLON_MAX_HEIGHT_PX:.0f} px"
+            )
         return (
             f"Soll: {IDEAL_WIDTH_MM:.0f} x {IDEAL_HEIGHT_MM:.0f} mm "
             f"(Toleranz +/-{DIMENSION_TOLERANCE_MM:.0f} mm)"
@@ -368,6 +400,7 @@ class MeasurementController(QObject):
             background_threshold=self._backend.background_threshold,
             pattern_inspector=pattern_inspector,
         )
+        self.idealDimensionsChanged.emit()
         try:
             self._backend.open()
         except Exception as error:

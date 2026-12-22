@@ -2,7 +2,12 @@ import unittest
 
 import numpy as np
 
-from backend import QualityWarningFilter, median_frames, part_classification
+from backend import (
+    QualityWarningFilter,
+    median_frames,
+    part_classification,
+    pylon_dimension_warning,
+)
 
 
 class QualityWarningFilterTests(unittest.TestCase):
@@ -76,6 +81,26 @@ class PartClassificationTests(unittest.TestCase):
             part_classification("Musterabweichung (82.0 %)"),
             "Schlechtteil",
         )
+
+    def test_pylon_pixel_dimensions_within_range_are_good_part(self) -> None:
+        self.assertEqual(pylon_dimension_warning(1830.0, 1560.0), "")
+        self.assertEqual(pylon_dimension_warning(1837.5, 1567.5), "")
+        self.assertEqual(pylon_dimension_warning(1845.0, 1575.0), "")
+        self.assertEqual(
+            part_classification(pylon_dimension_warning(1837.5, 1567.5)),
+            "Gutteil",
+        )
+
+    def test_pylon_pixel_dimensions_outside_range_are_bad_part(self) -> None:
+        for width, height in (
+            (1829.9, 1567.5),
+            (1845.1, 1567.5),
+            (1837.5, 1559.9),
+            (1837.5, 1575.1),
+        ):
+            warning = pylon_dimension_warning(width, height)
+            self.assertNotEqual(warning, "")
+            self.assertEqual(part_classification(warning), "Schlechtteil")
 
 
 if __name__ == "__main__":
